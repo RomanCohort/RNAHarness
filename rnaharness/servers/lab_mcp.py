@@ -10,6 +10,11 @@ Long jobs are never blocking: lab_run returns a run_id immediately and the
 agent polls lab_status. The API key lives in this process only and is never
 a tool parameter.
 
+These tools are MCP adapters, not the compute workers themselves. The heavy
+RNA jobs run on development-machine workers and are reached through the
+server-side /api/v1 facade and reverse tunnel. Keep this distinction visible
+to the center model so it can describe tool provenance accurately.
+
 Run:  python -m rnaharness.servers.lab_mcp
 """
 from __future__ import annotations
@@ -31,10 +36,14 @@ server = FastMCP(
     "lab_mcp",
     log_level="WARNING",
     instructions=(
-        "RomanCohort lab tools. lab_run returns a run_id immediately; poll "
-        "lab_status; fetch outputs with lab_files. Long tools never block a "
-        "single call. Every result is {ok, data, error, provenance, evidence}; "
-        "branch on error.code, not on the message text."
+        "MCP adapters for server-forwarded dev-machine RNA compute workers. "
+        "The center model calls these tools through AgentArts; the actual "
+        "structure/sequence/interaction jobs run on the dev machine and are "
+        "reached through the server forwarding facade. lab_run returns a "
+        "run_id immediately; poll lab_status; fetch outputs with lab_files. "
+        "Long tools never block a single call. Every result is {ok, data, "
+        "error, provenance, evidence}; branch on error.code, not on the "
+        "message text."
     ),
 )
 
@@ -173,8 +182,8 @@ def _drop_empty(payload: dict[str, Any]) -> dict[str, Any]:
 
 @server.tool(
     description=(
-        "Submit any RomanCohort lab tool and get a run_id back immediately. "
-        "use_when: you need one of the 14 hosted tools by id. "
+        "Submit a server-forwarded dev-machine compute job and get a run_id "
+        "back immediately. use_when: you need one of the hosted lab tools by id. "
         "not_for: waiting for the result — use lab_status. "
         "params must match the live manifest; unknown fields are rejected. "
         "HTTP 409 means an identical job is already running and its run_id is reused."

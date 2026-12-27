@@ -19,6 +19,7 @@ Code skill (`SKILL.md` + `scripts/lab.py`) — that path is unchanged.
 | `gateway/` | TypeScript gateway: sessions, ack/progress, HTTP + SSE |
 | `config/` | example OpenHarness MCP config |
 | `tests/` | Python tests for the lab API, local workers, entity/evidence and Occamy kernel |
+| `deploy/` | AgentArts container runtime, unified MCP ASGI entrypoint and signed invocation helper |
 | `_refs/` | vendored OpenHarness / BioClaw source for reference |
 
 ## Quick start
@@ -71,6 +72,30 @@ for the CLI.
 - [x] Local OpenAI-compatible Occamy kernel with dynamic worker discovery and exact RNA sequence references
 - [x] Local worker adapter, ViennaRNA folding, RhoFold+ PDB artifacts, entity/evidence lookup and provenance-aware tools
 
+## AgentArts runtime and MCP tool surface
+
+The `deploy/` directory holds the container and runtime entrypoint used for the
+Huawei Cloud AgentArts deployment (`GET /ping`, `POST /invocations`,
+`POST /mcp`). One unified FastMCP server fans in `lab_mcp`, `local_mcp`,
+`evidence_mcp`, `medical_mcp`, and `amber_mcp`.
+
+Additional tool groups beyond the core CLI skill:
+
+- `rnaharness/servers/medical_mcp.py` — public medical evidence tools
+  (`medline_search`, `clinical_trials_search`, `fda_drug_label`,
+  `fda_drug_event_signal`), no private API key, structured envelope results.
+- `rnaharness/servers/amber_mcp.py` — Amber-compatible RNA mechanics via
+  OpenMM + ParmEd (`amber_prepare`, `amber_minimize`, `amber_md`); reports
+  `dependency_missing` cleanly when OpenMM is unavailable.
+- `rnaharness/orchestration/` — SQLite-backed durable task ledger, strict plan
+  parser, checkpointed bounded runner, and deterministic verification gates
+  for long-running RNA work.
+
+`deploy/README.md` documents the deployed runtime, signed invocation
+(`x-hw-agentarts-session-id` must be included before signing), and known
+limitations. `tests/test_medical_mcp.py` and
+`tests/test_mcp_transport_security.py` cover the unified MCP entrypoint and
+Host-header allowlist. Run `python -m pytest -q -m "not live"` for offline tests.
 
 ## Local Occamy kernel
 

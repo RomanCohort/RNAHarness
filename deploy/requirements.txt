@@ -1,0 +1,7 @@
+# RNAHarness on AgentArts runtime
+# mcp 1.30.x keeps the FastMCP API the RNAHarness servers were written
+# against; mcp 2.x renamed FastMCP -> MCPServer, so this pin is load-bearing.
+mcp[cli]==1.30.0
+uvicorn[standard]==0.34.0
+starlette>=0.41,<2.0
+requests>=2.32,<3

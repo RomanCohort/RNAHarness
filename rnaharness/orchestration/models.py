@@ -9,6 +9,9 @@ from typing import Any
 class TaskState(str, Enum):
     QUEUED = "queued"
     RUNNING = "running"
+    RETRY_WAIT = "retry_wait"
+    CANCEL_REQUESTED = "cancel_requested"
+    UNKNOWN = "unknown"
     WAITING_EXTERNAL = "waiting_external"
     DONE = "done"
     FAILED = "failed"
@@ -39,7 +42,7 @@ class StepSpec:
         }
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "StepSpec":
+    def from_dict(cls, raw: dict[str, Any]) -> StepSpec:
         return cls(
             id=str(raw["id"]),
             tool=str(raw["tool"]),
@@ -61,7 +64,7 @@ class TaskPlan:
         return {"goal": self.goal, "steps": [s.to_dict() for s in self.steps]}
 
     @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> "TaskPlan":
+    def from_dict(cls, raw: dict[str, Any]) -> TaskPlan:
         return cls(
             goal=str(raw.get("goal") or "").strip(),
             steps=[StepSpec.from_dict(s) for s in raw.get("steps") or []],

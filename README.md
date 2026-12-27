@@ -25,6 +25,11 @@ Code skill (`SKILL.md` + `scripts/lab.py`) — that path is unchanged.
 
 ## Quick start
 
+For a local project task with synthetic inputs, follow the
+[project task walkthrough](docs/PROJECT-TASKS.zh-CN.md). The opt-in gateway
+mode uses a Python API, a separate worker and the SQLite ledger. It needs
+no model, API key or GPU. The default gateway still serves chat.
+
 For a fresh Windows checkout with local demo data, a standalone ViennaRNA
 benchmark, and the WeChat and QQ channel adapters, start with
 [从仓库构建 RNAHarness](docs/BUILD.zh-CN.md).

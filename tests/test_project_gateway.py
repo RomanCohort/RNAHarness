@@ -1,0 +1,398 @@
+"""Offline HTTP contract against a real Gateway, core and independent synthetic workers."""
+
+import hashlib
+import json
+import math
+import os
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("uvicorn")
+httpx = pytest.importorskip("httpx")
+
+ROOT = Path(__file__).resolve().parents[1]
+TASKS = "/v1/projects/A/tasks"
+EVENTS = "/v1/projects/A/events"
+REF = "art_demo_001@1"
+BODY = {"tool": "demo.checksum", "input_refs": [REF]}
+
+
+def local_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+class Stack:
+    def __init__(self, directory):
+        self.db = directory / "demo.sqlite3"
+        self.command = [sys.executable, "-m", "rnaharness.core", "--db", str(self.db)]
+        self.credentials = directory / "tokens.json"
+        self.run("init-demo", "--tokens-file", str(self.credentials))
+        self.tokens = json.loads(self.credentials.read_text(encoding="utf-8"))
+        self.children = []
+        self.core_port = local_port()
+        self.port = local_port()
+        while self.port == self.core_port:
+            self.port = local_port()
+        self.legacy_dir = directory / "chat"
+        self.http = httpx.Client(base_url=f"http://127.0.0.1:{self.port}", timeout=6, trust_env=False)
+
+    def close(self):
+        self.http.close()
+        for process in reversed(self.children):
+            stop(process)
+
+    def start(self, command, *, env=None, port=None):
+        process = subprocess.Popen(command, env=env, cwd=ROOT)
+        self.children.append(process)
+        if port is not None:
+            deadline = time.monotonic() + 10
+            while process.poll() is None and time.monotonic() < deadline:
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                        return process
+                except OSError:
+                    time.sleep(0.03)
+            pytest.fail(f"server did not start on port {port}")
+        return process
+
+    def serve(self):
+        self.core = self.start([*self.command, "serve", "--port", str(self.core_port)], port=self.core_port)
+
+    def gateway(self, *, project=True):
+        env = {
+            **os.environ,
+            "GATEWAY_PORT": str(self.port),
+            "GATEWAY_HOST": "127.0.0.1",
+            "GATEWAY_DATA_DIR": str(self.legacy_dir),
+        }
+        if project:
+            env["RNAHARNESS_CORE_URL"] = f"http://127.0.0.1:{self.core_port}"
+            # Project traffic must reach the local core even when Node's global proxy is enabled.
+            env["NODE_USE_ENV_PROXY"] = "1"
+            env["http_proxy"] = env["HTTP_PROXY"] = f"http://127.0.0.1:{self.port}"
+            env["no_proxy"] = env["NO_PROXY"] = ""
+        else:
+            env.pop("RNAHARNESS_CORE_URL", None)
+            env["OPENHARNESS_CMD"] = shutil.which("node")
+            env["OPENHARNESS_ARGS"] = json.dumps([str(ROOT / "gateway/test/fake-oh.mjs")])
+        self.node = self.start(["node", "--experimental-strip-types", "gateway/src/index.ts"], env=env, port=self.port)
+
+    def run(self, *args):
+        subprocess.run([*self.command, *args], cwd=ROOT, check=True, timeout=10)
+
+    def headers(self, actor="alice", **extra):
+        return {"Authorization": "Bearer " + self.tokens[actor], **extra}
+
+    def submit(self, key="request-1", actor="alice", project="A", status=202, **overrides):
+        response = self.http.post(
+            f"/v1/projects/{project}/tasks",
+            json={**BODY, **overrides},
+            headers=self.headers(actor, **{"Idempotency-Key": key}),
+        )
+        assert response.status_code == status, response.text
+        if status == 202:
+            return "/v1/tasks/" + response.json()["task_id"]
+        return response.json()
+
+    def get(self, path, actor="alice", status=200):
+        response = self.http.get(path, headers=self.headers(actor))
+        assert response.status_code == status, response.text
+        assert "no-store" in response.headers["cache-control"]
+        return response.json()
+
+    def wait(self, task, state, actor="alice"):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            row = self.get(task, actor)
+            if row["state"] == state and (state != "running" or row["attempt"]):
+                return row
+            time.sleep(0.03)
+        pytest.fail(f"expected {state}, last state {row['state']}")
+
+    @contextmanager
+    def events(self, cursor="0"):
+        headers = self.headers(**{"Last-Event-ID": cursor})
+        with self.http.stream("GET", EVENTS, headers=headers) as response:
+            assert response.status_code == 200
+            assert response.headers["content-type"].startswith("text/event-stream")
+            lines = response.iter_lines()
+            assert next(lines) == ": connected"
+            assert next(lines) == ""
+            yield lines
+
+
+@pytest.fixture
+def stack(tmp_path):
+    if not shutil.which("node"):
+        pytest.skip("requires Node.js 22.6+")
+    version = subprocess.check_output(["node", "--version"], text=True)
+    if tuple(map(int, version.lstrip("v").split(".")[:2])) < (22, 6):
+        pytest.skip("gateway source tests require Node.js 22.6+")
+    services = Stack(tmp_path)
+    try:
+        services.serve()
+        services.gateway()
+        yield services
+    finally:
+        services.close()
+
+
+def read_event(lines, kind, task):
+    cursor = next(lines).removeprefix("id: ")
+    assert len(cursor) == 32
+    assert next(lines) == "event: " + kind
+    data = json.loads(next(lines).removeprefix("data: "))
+    assert set(data) == {"task_id", "created_at"}
+    assert task == "/v1/tasks/" + data["task_id"]
+    assert next(lines) == ""
+    return cursor
+
+
+def test_submission_and_project_switch(stack):
+    assert stack.http.get("/health").json() == {"ok": True, "mode": "project"}
+    assert stack.http.post("/messages", json={}).status_code == 404
+    assert not stack.legacy_dir.exists()
+    assert stack.http.get(TASKS).status_code == 401
+    assert stack.http.get(TASKS, headers={"Authorization": "Bearer invalid"}).status_code == 401
+    assert stack.http.post(TASKS, headers=stack.headers(), json=BODY).status_code == 422
+    for invalid in (
+        {"actor_id": "bob"},
+        {"project_id": "B"},
+        {"tool": "other"},
+        {"resources": {"gpu_count": 1}},
+        {"input_refs": ["local/path"]},
+        {"timeout_seconds": 30},
+        {"priority": "P0"},
+    ):
+        assert stack.submit(status=422, **invalid) == {"error": "invalid_request"}
+    stack.submit(input_refs=["art_demo_999@1"], status=404)
+    stack.submit(actor="bob", status=404)
+    stack.submit(actor="carol", status=404)
+    assert stack.get(TASKS) == {"tasks": [], "last_event_id": "0"}
+    task = stack.submit()
+    assert stack.submit(resources={"cpu_cores": 1, "gpu_count": 0}, timeout_seconds=300, priority="P2") == task
+    assert stack.submit(status=409, input_refs=["art_demo_002@1"]) == {"error": "idempotency_conflict"}
+    assert stack.get(task)["wait_reason"] == "waiting_for_worker"
+    assert stack.get(task)["can_cancel"]
+    assert not stack.get(task, "carol")["can_cancel"]
+    assert stack.get(task, "bob", 404) == {"error": "not_found"}
+    assert stack.http.post(task + "/cancel", headers=stack.headers("carol")).status_code == 404
+    task_b = stack.submit(actor="bob", project="B")
+    stack.get(task_b, status=404)
+    stack.get("/v1/projects/B/tasks", status=404)
+    stack.run("grant", "B", "alice", "member")
+    also_b = stack.submit(project="B")
+    assert len({task, task_b, also_b}) == 3
+    assert stack.get(TASKS)["tasks"] == [stack.get(task)]
+    assert stack.get("/v1/projects/B/tasks")["tasks"] == [stack.get(task_b), stack.get(also_b)]
+    for bad_cursor in ("invalid", stack.get("/v1/projects/B/tasks")["last_event_id"]):
+        headers = stack.headers(**{"Last-Event-ID": bad_cursor})
+        response = stack.http.get(EVENTS, headers=headers)
+        assert response.status_code == 409
+        assert response.json() == {"error": "snapshot_required"}
+
+
+def test_restart_and_replay_to_verified_receipt(stack):
+    task = stack.submit()
+    with stack.events() as lines:
+        cursor = read_event(lines, "task.created", task)
+    assert stack.get(TASKS)["last_event_id"] == cursor
+    stop(stack.core)
+    assert stack.get(task, status=503) == {"error": "core_unavailable"}
+    stop(stack.node)
+    stack.serve()
+    stack.gateway()
+    assert stack.submit() == task
+    assert stack.get(task)["state"] == "queued"
+    stack.run("worker", "--once", "--worker-id", "test-worker")
+    with stack.events(cursor) as lines:
+        cursors = [read_event(lines, kind, task) for kind in ("tool.started", "tool.completed", "task.completed")]
+    assert len({cursor, *cursors}) == 4
+    assert stack.get(TASKS)["last_event_id"] == cursors[-1]
+    completed = stack.get(task)
+    assert completed["state"] == "done" and not completed["can_cancel"]
+    path = "/v1/artifacts/" + completed["artifact_id"]
+    response = stack.http.get(path, headers=stack.headers())
+    assert hashlib.sha256(response.content).hexdigest() == completed["digest"]
+    expected = hashlib.sha256(f"synthetic A {REF}\n".encode()).hexdigest()
+    assert response.json() == {"input_ref": REF, "sha256": expected}
+    lineage = stack.get(path + "/lineage")
+    assert lineage["digest"] == completed["digest"]
+    assert lineage["input_sha256"] == expected
+    assert lineage["worker_id"] == "test-worker"
+    assert lineage["actor_id"] == "alice"
+    assert lineage["project_id"] == "A"
+    assert lineage["tool_version"] == "1"
+    assert stack.submit() == task
+    assert stack.get(TASKS)["last_event_id"] == cursors[-1]
+
+
+def test_revocation_during_execution_stops_stream_and_protects_result(stack):
+    task = stack.submit()
+    worker = stack.start([*stack.command, "worker", "--once", "--delay", "2"])
+    with stack.events() as lines:
+        read_event(lines, "task.created", task)
+        read_event(lines, "tool.started", task)
+        stack.run("revoke", "A", "alice")
+        assert stack.get(task, "carol")["state"] == "running"
+        assert list(lines) == []  # EOF on the original connection, even on an idle project.
+    stack.get(TASKS, status=404)
+    stack.get(EVENTS, status=404)
+    stack.get(task, status=404)
+    stack.submit(status=404)
+    assert stack.http.post(task + "/cancel", headers=stack.headers()).status_code == 404
+    assert worker.wait(timeout=8) == 0
+    completed = stack.get(task, "carol")
+    assert completed["state"] == "done"
+    artifact = "/v1/artifacts/" + completed["artifact_id"]
+    for path in (task, artifact, artifact + "/lineage"):
+        for actor in ("alice", "bob"):
+            assert stack.get(path, actor, 404) == {"error": "not_found"}
+    assert stack.get(artifact, "carol")["input_ref"] == REF
+    assert stack.get(artifact + "/lineage", "carol")["project_id"] == "A"
+    with closing(sqlite3.connect(stack.db)) as db:
+        audit = db.execute(
+            "SELECT action,task_id FROM project_audit WHERE actor_id='alice' AND project_id='A' ORDER BY rowid"
+        ).fetchall()
+    assert audit == [
+        ("member", None),
+        ("revoked", None),
+        ("stream_blocked", None),
+        ("published_to_project", completed["task_id"]),
+    ]
+
+
+def test_cancellation_waits_for_ack_and_never_publishes(stack):
+    queued = stack.submit()
+    for _ in range(2):
+        response = stack.http.post(queued + "/cancel", headers=stack.headers())
+        assert response.status_code == 200
+        assert response.json()["state"] == "cancelled"
+    task = stack.submit(key="running")
+    worker = stack.start([*stack.command, "worker", "--once", "--delay", "20"])
+    stack.wait(task, "running")
+    response = stack.http.post(task + "/cancel", headers=stack.headers())
+    assert response.status_code == 202
+    assert response.json()["state"] == "cancel_requested"
+    assert worker.wait(timeout=8) == 0
+    for path in (task, queued):
+        row = stack.get(path)
+        assert row["state"] == "cancelled"
+        assert row["cancel_reason"] == "cancelled by submitter"
+        assert row["artifact_id"] is None and not row["can_cancel"]
+
+
+def test_worker_process_loss_is_recovered_once(stack):
+    task = stack.submit()
+    lost = stack.start([*stack.command, "worker", "--worker-id", "lost", "--lease-seconds", "0.8", "--delay", "20"])
+    assert stack.wait(task, "running")["attempt"] == 1
+    stop(lost)
+    stack.start([*stack.command, "worker", "--worker-id", "recovered"])
+    completed = stack.wait(task, "done")
+    assert completed["attempt"] == 2
+    lineage = stack.get("/v1/artifacts/" + completed["artifact_id"] + "/lineage")
+    assert lineage["worker_id"] == "recovered"
+    assert lineage["epoch"] == lineage["publication_epoch"] == 2
+    with stack.events() as lines:
+        for kind in ("task.created", "tool.started", "tool.started", "tool.completed", "task.completed"):
+            cursor = read_event(lines, kind, task)
+    assert stack.get(TASKS)["last_event_id"] == cursor
+
+
+def test_concurrent_replays_with_two_local_workers(stack):
+    """Single-machine exercise. Latency is diagnostic only, with no CI hardware target."""
+    for worker in ("one", "two"):
+        stack.start([*stack.command, "worker", "--worker-id", worker])
+    gate = Barrier(20, timeout=15)
+
+    def client(index):
+        samples = []
+        with httpx.Client(base_url=stack.http.base_url, headers=stack.headers(), trust_env=False, timeout=10) as http:
+            gate.wait()
+            # Each client repeats one of its neighbour's keys.
+            for key in [*range(index, 200, 20), (index + 1) % 20]:
+                started = time.monotonic()
+                response = http.post(TASKS, json=BODY, headers={"Idempotency-Key": f"load-{key}"})
+                elapsed = time.monotonic() - started
+                assert response.status_code == 202
+                samples.append((key, response.json()["task_id"], elapsed))
+        return samples
+
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        results = [sample for batch in pool.map(client, range(20)) for sample in batch]
+    tasks = {key: task for key, task, _ in results}
+    assert len(results) == 220 and len(set(tasks.values())) == 200
+    assert all(tasks[key] == task for key, task, _ in results)
+    p95 = sorted(t for _, _, t in results)[math.ceil(0.95 * len(results)) - 1]
+    print(f"220 local submissions, p95 {p95 * 1000:.1f} ms")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        rows = stack.get(TASKS)["tasks"]
+        if all(row["state"] == "done" for row in rows):
+            break
+        time.sleep(0.1)
+    assert {row["task_id"] for row in rows} == set(tasks.values())
+    assert all(row["state"] == "done" and row["attempt"] == 1 and row["artifact_id"] for row in rows)
+    assert len({row["artifact_id"] for row in rows}) == 200
+    with closing(sqlite3.connect(stack.db)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        counts = db.execute("SELECT event_type,count(*),count(DISTINCT task_id) FROM events GROUP BY event_type")
+        assert sorted(counts) == [
+            (name, 200, 200) for name in ("task.completed", "task.created", "tool.completed", "tool.started")
+        ]
+
+
+def test_switch_back_to_legacy_chat_uses_only_the_fake_kernel(stack):
+    stop(stack.node)
+    stack.gateway(project=False)
+    assert stack.http.get(TASKS).status_code == 404
+    assert stack.http.get("/health").json()["channel_connected"]
+    reply = stack.http.post("/messages", json={"chat_jid": "http:test", "content": "test"})
+    assert reply.status_code == 202
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        events = stack.http.get("/tasks/" + reply.json()["task_id"]).json()["events"]
+        if any(event["type"] == "answer.completed" for event in events):
+            return
+        time.sleep(0.05)
+    pytest.fail("legacy fake kernel did not respond")
+
+
+def test_init_never_overwrites_local_credentials(stack):
+    if os.name == "posix":
+        assert stack.credentials.stat().st_mode & 0o077 == 0
+        assert stack.db.stat().st_mode & 0o077 == 0
+    attempt = subprocess.run(
+        [*stack.command, "init-demo", "--tokens-file", str(stack.credentials)],
+        capture_output=True,
+        check=False,
+        cwd=ROOT,
+        timeout=10,
+    )
+    assert attempt.returncode and not attempt.stdout
+    assert json.loads(stack.credentials.read_text(encoding="utf-8")) == stack.tokens
+    assert stack.get(TASKS)["tasks"] == []

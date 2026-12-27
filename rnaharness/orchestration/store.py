@@ -63,6 +63,15 @@ CREATE INDEX IF NOT EXISTS steps_due_idx ON steps(state, next_attempt_at);
 """
 
 
+DUE_TASKS = """
+SELECT task_id,updated_at FROM tasks
+WHERE (state IN ('running','cancel_requested') AND lease_until<=?)
+   OR (state='retry_wait' AND EXISTS (
+       SELECT 1 FROM steps WHERE task_id=tasks.task_id
+       AND state='queued' AND attempt>0 AND next_attempt_at<=?))
+"""
+
+
 @dataclass(frozen=True)
 class TaskLease:
     """The grant returned by one successful claim, even when worker IDs are reused."""
@@ -168,59 +177,63 @@ class TaskStore:
         key = idempotency_key or uuid.uuid4().hex
         # Freeze mutable nested parameters before waiting for another writer.
         plan_json = json.dumps(plan.to_dict(), ensure_ascii=False, allow_nan=False)
+        with self._write() as now:
+            return self._create_task(session_id, plan_json, key, max_attempts, now)
+
+    def _create_task(self, session_id: str, plan_json: str, key: str, max_attempts: int, now: float) -> str:
+        """Insert or reuse a task inside the caller's write transaction."""
         plan_data = json.loads(plan_json)
         digest = _request_hash(session_id, plan_data, max_attempts)
-        with self._write() as now:
-            existing = self._db.execute(
-                """SELECT task_id,request_hash,session_id,plan_json,max_attempts
-                   FROM tasks WHERE idempotency_key=?""", (key,)
-            ).fetchone()
-            if existing:
-                previous = existing["request_hash"] or _request_hash(
-                    existing["session_id"], json.loads(existing["plan_json"]), existing["max_attempts"]
-                )
-                if previous != digest:
-                    raise IdempotencyConflict("idempotency key already used for another request")
-                if existing["request_hash"] is None:
-                    self._db.execute("UPDATE tasks SET request_hash=? WHERE task_id=?", (digest, existing["task_id"]))
-                return str(existing["task_id"])
-            task_id = uuid.uuid4().hex
+        existing = self._db.execute(
+            """SELECT task_id,request_hash,session_id,plan_json,max_attempts
+               FROM tasks WHERE idempotency_key=?""", (key,)
+        ).fetchone()
+        if existing:
+            previous = existing["request_hash"] or _request_hash(
+                existing["session_id"], json.loads(existing["plan_json"]), existing["max_attempts"]
+            )
+            if previous != digest:
+                raise IdempotencyConflict("idempotency key already used for another request")
+            if existing["request_hash"] is None:
+                self._db.execute("UPDATE tasks SET request_hash=? WHERE task_id=?", (digest, existing["task_id"]))
+            return str(existing["task_id"])
+        task_id = uuid.uuid4().hex
+        self._db.execute(
+            """INSERT INTO tasks
+               (task_id,idempotency_key,request_hash,session_id,goal,state,plan_json,
+                attempt,max_attempts,created_at,updated_at)
+               VALUES (?,?,?,?,?,?,?,0,?,?,?)""",
+            (
+                task_id,
+                key,
+                digest,
+                session_id,
+                plan_data["goal"],
+                TaskState.QUEUED.value,
+                plan_json,
+                max_attempts,
+                now,
+                now,
+            ),
+        )
+        for step in plan_data["steps"]:
             self._db.execute(
-                """INSERT INTO tasks
-                   (task_id,idempotency_key,request_hash,session_id,goal,state,plan_json,
-                    attempt,max_attempts,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?,0,?,?,?)""",
+                """INSERT INTO steps
+                   (task_id,step_id,state,tool,params_json,max_attempts,
+                    next_attempt_at,updated_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
                 (
                     task_id,
-                    key,
-                    digest,
-                    session_id,
-                    plan_data["goal"],
+                    step["id"],
                     TaskState.QUEUED.value,
-                    plan_json,
-                    max_attempts,
+                    step["tool"],
+                    json.dumps(step["params"], ensure_ascii=False),
+                    step["max_attempts"],
                     now,
                     now,
                 ),
             )
-            for step in plan_data["steps"]:
-                self._db.execute(
-                    """INSERT INTO steps
-                       (task_id,step_id,state,tool,params_json,max_attempts,
-                        next_attempt_at,updated_at)
-                       VALUES (?,?,?,?,?,?,?,?)""",
-                    (
-                        task_id,
-                        step["id"],
-                        TaskState.QUEUED.value,
-                        step["tool"],
-                        json.dumps(step["params"], ensure_ascii=False),
-                        step["max_attempts"],
-                        now,
-                        now,
-                    ),
-                )
-            self._event(task_id, "task.created", {"goal": plan_data["goal"], "steps": len(plan_data["steps"])}, now)
+        self._event(task_id, "task.created", {"goal": plan_data["goal"], "steps": len(plan_data["steps"])}, now)
         return task_id
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
@@ -249,12 +262,7 @@ class TaskStore:
         with self._lock:
             now = time.time()
             rows = self._db.execute(
-                """SELECT task_id FROM tasks
-                   WHERE (state IN ('running','cancel_requested') AND lease_until<=?)
-                      OR (state='retry_wait' AND EXISTS (
-                          SELECT 1 FROM steps WHERE task_id=tasks.task_id
-                          AND state='queued' AND attempt>0 AND next_attempt_at<=?))
-                   ORDER BY updated_at,task_id LIMIT ?""", (now, now, limit)
+                f"SELECT task_id FROM ({DUE_TASKS}) ORDER BY updated_at,task_id LIMIT ?", (now, now, limit)
             ).fetchall()
         return [row["task_id"] for row in rows]
 
@@ -383,12 +391,16 @@ class TaskStore:
                 "SELECT 1 FROM steps WHERE task_id=? AND state!='done' LIMIT 1", (lease.task_id,)
             ).fetchone():
                 raise ValueError("cannot finish a task with incomplete steps")
-            self._db.execute(
-                """UPDATE tasks SET state='done', result_json=?, error=NULL,
-                   lease_until=NULL, worker_id=NULL, updated_at=? WHERE task_id=?""",
-                (json.dumps(result, ensure_ascii=False, default=str), now, lease.task_id),
-            )
-            self._event(lease, "task.completed", {"result": result}, now)
+            self._publish(lease, result, now)
+
+    def _publish(self, lease: TaskLease, result: Any, now: float) -> None:
+        """Publish inside the fenced transaction, together with any domain-specific records."""
+        self._db.execute(
+            """UPDATE tasks SET state='done', result_json=?, error=NULL,
+               lease_until=NULL, worker_id=NULL, updated_at=? WHERE task_id=?""",
+            (json.dumps(result, ensure_ascii=False, default=str), now, lease.task_id),
+        )
+        self._event(lease, "task.completed", {"result": result}, now)
 
     def fail_task(self, lease: TaskLease, error: str) -> None:
         with self._write(lease) as now:
@@ -433,26 +445,30 @@ class TaskStore:
     def request_cancel(self, task_id: str, *, reason: str = "cancelled by caller") -> str:
         """Request cooperative stop. Only work with no outstanding execution can stop immediately."""
         with self._write() as now:
-            task = self._db.execute(
-                "SELECT state,lease_until FROM tasks WHERE task_id=?", (task_id,)
-            ).fetchone()
-            if task is None:
-                raise KeyError(task_id)
-            if task["state"] in ("cancel_requested", "cancelled", "done", "failed", "unknown"):
-                return task["state"]
-            reason = reason[:2000]
-            self._db.execute("UPDATE tasks SET cancel_reason=? WHERE task_id=?", (reason, task_id))
-            if task["state"] in ("queued", "retry_wait"):
-                self._cancel(task_id, reason, now)
-                return TaskState.CANCELLED.value
-            if task["state"] == "waiting_external" or (task["lease_until"] or 0) <= now:
-                self._unknown(task_id, "cannot confirm that execution stopped", now)
-                return TaskState.UNKNOWN.value
-            self._db.execute(
-                "UPDATE tasks SET state='cancel_requested',updated_at=? WHERE task_id=?", (now, task_id)
-            )
-            self._event(task_id, "task.cancel_requested", {"reason": reason}, now)
-            return TaskState.CANCEL_REQUESTED.value
+            return self._request_cancel(task_id, reason, now)
+
+    def _request_cancel(self, task_id: str, reason: str, now: float) -> str:
+        """Request a stop inside the caller's write transaction."""
+        task = self._db.execute(
+            "SELECT state,lease_until FROM tasks WHERE task_id=?", (task_id,)
+        ).fetchone()
+        if task is None:
+            raise KeyError(task_id)
+        if task["state"] in ("cancel_requested", "cancelled", "done", "failed", "unknown"):
+            return task["state"]
+        reason = reason[:2000]
+        self._db.execute("UPDATE tasks SET cancel_reason=? WHERE task_id=?", (reason, task_id))
+        if task["state"] in ("queued", "retry_wait"):
+            self._cancel(task_id, reason, now)
+            return TaskState.CANCELLED.value
+        if task["state"] == "waiting_external" or (task["lease_until"] or 0) <= now:
+            self._unknown(task_id, "cannot confirm that execution stopped", now)
+            return TaskState.UNKNOWN.value
+        self._db.execute(
+            "UPDATE tasks SET state='cancel_requested',updated_at=? WHERE task_id=?", (now, task_id)
+        )
+        self._event(task_id, "task.cancel_requested", {"reason": reason}, now)
+        return TaskState.CANCEL_REQUESTED.value
 
     def acknowledge_cancel(self, lease: TaskLease) -> None:
         """Called by the still-current worker once its executor has returned."""

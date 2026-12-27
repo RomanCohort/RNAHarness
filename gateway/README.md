@@ -15,6 +15,16 @@ lab_mcp  lab_run / lab_status / lab_files + 6 typed RNA tools
 
 One loop only: the gateway does not plan and does not call research tools.
 
+## Project task mode
+
+Set `RNAHARNESS_CORE_URL=http://127.0.0.1:8765` before startup to enable the
+[local project demo](../docs/PROJECT-TASKS.zh-CN.md). The gateway must bind
+to `127.0.0.1`. It exposes the project `/v1` routes and `/health` only.
+The core authorizes every operation. A core outage returns 503 for new
+requests. Clients can resume dropped streams with `Last-Event-ID`.
+
+Unset the variable and restart to use the default chat API described below.
+
 ## Run
 
 ```bash

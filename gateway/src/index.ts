@@ -7,42 +7,58 @@ import { HttpChannel } from './channels/http.ts';
 import { Gateway } from './gateway.ts';
 import { OpenHarnessOneShot } from './kernel.ts';
 import { logger } from './logger.ts';
+import { createProjectServer } from './project-server.ts';
 import { createApp } from './server.ts';
 import { SessionStore } from './sessions.ts';
 
 const port = Number(process.env.GATEWAY_PORT ?? 8787);
 const host = process.env.GATEWAY_HOST ?? '127.0.0.1';
-const dataDir = resolve(process.env.GATEWAY_DATA_DIR ?? 'gateway-data');
+const origin = process.env.RNAHARNESS_CORE_URL;
+if (origin !== undefined && host !== '127.0.0.1') {
+  throw new Error('The project demo gateway must listen on 127.0.0.1');
+}
+const { server, disconnect } = origin === undefined
+  ? await legacyServer()
+  : { server: createProjectServer(origin), disconnect: async () => {} };
 
-const kernelCommand = process.env.OPENHARNESS_CMD ?? 'oh';
-const kernelArgs = parseArgs(process.env.OPENHARNESS_ARGS);
-const kernel = new OpenHarnessOneShot({
-  command: kernelCommand,
-  args: kernelArgs,
-  timeoutMs: Number(process.env.KERNEL_TIMEOUT_MS ?? 10 * 60 * 1000),
-});
-const sessions = new SessionStore(dataDir);
-
-const holder: { gateway?: Gateway } = {};
-const channel = new HttpChannel(async (chatJid, msg) => {
-  await holder.gateway?.handleInbound(chatJid, msg.content);
-});
-const gateway = new Gateway(channel, kernel, sessions, {
-  ackText: process.env.GATEWAY_ACK_TEXT ?? '收到，正在处理…',
-});
-holder.gateway = gateway;
-
-await channel.connect();
-const server = createApp({ gateway, channel, kernelCommand });
 server.listen(port, host, () => {
-  logger.info(`gateway listening on http://${host}:${port}`, { dataDir, kernel: kernelCommand });
+  logger.info(`gateway listening on http://${host}:${port}`, { mode: origin ? 'project' : 'chat' });
 });
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, () => {
     logger.info(`received ${signal}, shutting down`);
-    server.close(() => void channel.disconnect().finally(() => process.exit(0)));
+    server.close(() => void disconnect().finally(() => process.exit(0)));
+    if (origin !== undefined) server.closeAllConnections();
   });
+}
+
+async function legacyServer() {
+  const dataDir = resolve(process.env.GATEWAY_DATA_DIR ?? 'gateway-data');
+
+  const kernelCommand = process.env.OPENHARNESS_CMD ?? 'oh';
+  const kernelArgs = parseArgs(process.env.OPENHARNESS_ARGS);
+  const kernel = new OpenHarnessOneShot({
+    command: kernelCommand,
+    args: kernelArgs,
+    timeoutMs: Number(process.env.KERNEL_TIMEOUT_MS ?? 10 * 60 * 1000),
+  });
+  const sessions = new SessionStore(dataDir);
+
+  const holder: { gateway?: Gateway } = {};
+  const channel = new HttpChannel(async (chatJid, msg) => {
+    await holder.gateway?.handleInbound(chatJid, msg.content);
+  });
+  const gateway = new Gateway(channel, kernel, sessions, {
+    ackText: process.env.GATEWAY_ACK_TEXT ?? '收到，正在处理…',
+  });
+  holder.gateway = gateway;
+
+  await channel.connect();
+  return {
+    server: createApp({ gateway, channel, kernelCommand }),
+    disconnect: () => channel.disconnect(),
+  };
 }
 
 function parseArgs(raw: string | undefined): string[] {

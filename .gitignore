@@ -20,3 +20,6 @@ _refs/
 .env
 .env.*
 *.log
+
+# Local synthetic project ledger and one-time credentials
+.rnaharness-demo/

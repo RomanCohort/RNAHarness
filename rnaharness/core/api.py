@@ -1,0 +1,138 @@
+"""Loopback HTTP surface for the synthetic project worker."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from typing import Annotated, Literal
+
+from fastapi import Depends, FastAPI, Header, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..orchestration import IdempotencyConflict
+from .store import (
+    AccessDenied,
+    CorruptArtifact,
+    CursorExpired,
+    InvalidToken,
+    ProjectStore,
+)
+
+
+class Resources(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    cpu_cores: int = Field(default=1, ge=1, le=1)
+    gpu_count: int = Field(default=0, ge=0, le=0)
+
+
+class Submission(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    tool: Literal["demo.checksum"]
+    input_refs: list[Annotated[str, Field(pattern=r"^art_demo_[0-9]{3}@[0-9]+$", max_length=64)]] = Field(
+        min_length=1, max_length=1
+    )
+    resources: Resources = Field(default_factory=Resources)
+    priority: Literal["P2"] = "P2"
+    timeout_seconds: int = Field(default=300, ge=300, le=300)
+
+
+def bearer(authorization: Annotated[str | None, Header()] = None) -> str:
+    scheme, _, token = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise InvalidToken
+    return token
+
+
+Token = Annotated[str, Depends(bearer)]
+Key = Annotated[str, Header(alias="Idempotency-Key", pattern=r"^[A-Za-z0-9._:-]{1,128}$")]
+
+
+def create_app(store: ProjectStore) -> FastAPI:
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.exception_handler(InvalidToken)
+    async def unauthenticated(request: Request, exc: InvalidToken):
+        return JSONResponse({"error": "unauthorized"}, 401, headers={"WWW-Authenticate": "Bearer"})
+
+    @app.exception_handler(AccessDenied)
+    async def not_found(request: Request, exc: AccessDenied):
+        return JSONResponse({"error": "not_found"}, 404)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request: Request, exc: RequestValidationError):
+        return JSONResponse({"error": "invalid_request"}, 422)
+
+    @app.exception_handler(IdempotencyConflict)
+    async def conflict(request: Request, exc: IdempotencyConflict):
+        return JSONResponse({"error": "idempotency_conflict"}, 409)
+
+    @app.exception_handler(CursorExpired)
+    async def reset_cursor(request: Request, exc: CursorExpired):
+        return JSONResponse({"error": "snapshot_required"}, 409)
+
+    @app.exception_handler(CorruptArtifact)
+    async def invalid_artifact(request: Request, exc: CorruptArtifact):
+        return JSONResponse({"error": "artifact_integrity_failed"}, 500)
+
+    @app.post("/v1/projects/{project}/tasks", status_code=202)
+    def submit(project: str, body: Submission, token: Token, key: Key):
+        return {"task_id": store.submit(token, project, key, body.input_refs[0])}
+
+    @app.get("/v1/projects/{project}/tasks")
+    def snapshot(project: str, token: Token):
+        return store.snapshot(token, project)
+
+    @app.get("/v1/tasks/{task_id}")
+    def task(task_id: str, token: Token):
+        return store.task(token, task_id)
+
+    @app.post("/v1/tasks/{task_id}/cancel")
+    def cancel(task_id: str, token: Token):
+        state = store.cancel(token, task_id)
+        return JSONResponse({"task_id": task_id, "state": state}, 202 if state == "cancel_requested" else 200)
+
+    @app.get("/v1/artifacts/{artifact_id}")
+    def artifact(artifact_id: str, token: Token):
+        content, _ = store.artifact(token, artifact_id)
+        return Response(content, media_type="application/json", headers={"Cache-Control": "no-store"})
+
+    @app.get("/v1/artifacts/{artifact_id}/lineage")
+    def lineage(artifact_id: str, token: Token):
+        return store.artifact(token, artifact_id)[1]
+
+    @app.get("/v1/projects/{project}/events")
+    async def events(request: Request, project: str, token: Token, last_event_id: Annotated[str, Header()] = "0"):
+        grant, cursor = await asyncio.to_thread(store.open_stream, token, project, last_event_id)
+
+        async def stream(after: int):
+            yield ": connected\n\n"
+            last_ping = time.monotonic()
+            while not await request.is_disconnected():
+                try:
+                    item = await asyncio.to_thread(store.next_event, token, project, grant, after)
+                except (InvalidToken, AccessDenied):
+                    return
+                if item:
+                    after = item.pop("seq")
+                    event_id = item.pop("event_id")
+                    kind = item.pop("event_type")
+                    yield f"id: {event_id}\nevent: {kind}\ndata: {json.dumps(item)}\n\n"
+                else:
+                    if time.monotonic() - last_ping >= 15:
+                        yield ": ping\n\n"
+                        last_ping = time.monotonic()
+                    await asyncio.sleep(0.2)
+
+        return StreamingResponse(
+            stream(cursor),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-store, no-transform",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    return app

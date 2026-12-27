@@ -20,6 +20,7 @@ Code skill (`SKILL.md` + `scripts/lab.py`) — that path is unchanged.
 | `config/` | example OpenHarness MCP config |
 | `tests/` | Python tests for the lab API, local workers, entity/evidence and Occamy kernel |
 | `deploy/` | AgentArts container runtime, unified MCP ASGI entrypoint and signed invocation helper |
+| `self_learning/` | server-side continuous learner and agent tool-call telemetry scripts |
 | `_refs/` | vendored OpenHarness / BioClaw source for reference |
 
 ## Quick start
@@ -93,8 +94,13 @@ Additional tool groups beyond the core CLI skill:
 
 `deploy/README.md` documents the deployed runtime, signed invocation
 (`x-hw-agentarts-session-id` must be included before signing), and known
-limitations. `tests/test_medical_mcp.py` and
-`tests/test_mcp_transport_security.py` cover the unified MCP entrypoint and
+limitations.
+
+`self_learning/` contains the server-side continuous literature learner
+(10-minute systemd timer, rotating query pool, KB digests) and the read-only
+Open WebUI tool-call telemetry collector / report script.
+
+`tests/test_medical_mcp.py` and `tests/test_mcp_transport_security.py` cover the unified MCP entrypoint and
 Host-header allowlist. Run `python -m pytest -q -m "not live"` for offline tests.
 
 ## Local Occamy kernel

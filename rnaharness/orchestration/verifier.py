@@ -43,7 +43,7 @@ class DefaultVerifier:
                 False,
                 str(error.get("code") or "TOOL_FAILED"),
                 str(error.get("message") or "tool returned ok=false"),
-                bool(error.get("retryable", False)),
+                error.get("retryable") is True,
             )
         data = result.get("data")
         if data is None and not step.allow_empty:

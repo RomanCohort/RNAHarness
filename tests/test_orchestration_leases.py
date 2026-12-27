@@ -21,9 +21,10 @@ class LedgerTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "tasks.db"
-        self.store = TaskStore(self.path)
+        safe = {"stub", "first", "second"}
+        self.store = TaskStore(self.path, replay_safe_tools=safe)
         self.addCleanup(self.store.close)
-        self.other = TaskStore(self.path)
+        self.other = TaskStore(self.path, replay_safe_tools=safe)
         self.addCleanup(self.other.close)
         self.plan = parse_plan({"goal": "demo", "steps": [{"id": "a", "tool": "stub"}]})
         clock = patch("time.time", return_value=1000)
@@ -195,7 +196,7 @@ class LedgerTests(unittest.TestCase):
             return {"ok": False, "error": {"code": "BUSY", "retryable": True}}
 
         task = TaskRunner(self.store, execute).run_task(task_id)
-        self.assertEqual(task["state"], "waiting_external")
+        self.assertEqual(task["state"], "retry_wait")
         self.assertEqual(task["attempt"], 2)
         self.assertEqual([step["attempt"] for step in task["steps"]], [1, 1])
         self.assertEqual(task["steps"][0]["result"], success(1))

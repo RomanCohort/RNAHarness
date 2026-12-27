@@ -2,12 +2,14 @@
 
 from .models import StepSpec, TaskPlan, TaskState
 from .planner import PlanError, parse_plan
-from .runner import TaskRunner
-from .store import LeaseLost, TaskLease, TaskStore
+from .runner import TaskRunner, check_cancelled
+from .store import CancelRequested, IdempotencyConflict, LeaseLost, TaskLease, TaskStore
 from .verifier import DefaultVerifier, Verification
 
 __all__ = [
+    "CancelRequested",
     "DefaultVerifier",
+    "IdempotencyConflict",
     "LeaseLost",
     "PlanError",
     "StepSpec",
@@ -17,5 +19,6 @@ __all__ = [
     "TaskState",
     "TaskStore",
     "Verification",
+    "check_cancelled",
     "parse_plan",
 ]

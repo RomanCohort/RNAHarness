@@ -2,14 +2,20 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from rnaharness.orchestration import DefaultVerifier, TaskPlan, TaskRunner, TaskStore, parse_plan
+from rnaharness.orchestration import (
+    DefaultVerifier,
+    TaskPlan,
+    TaskRunner,
+    TaskStore,
+    parse_plan,
+)
 
 
 class OrchestrationTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.store = TaskStore(self.root / "tasks.db")
+        self.store = TaskStore(self.root / "tasks.db", replay_safe_tools={"x"})
 
     def tearDown(self):
         self.store.close()
@@ -58,7 +64,7 @@ class OrchestrationTests(unittest.TestCase):
 
         runner = TaskRunner(self.store, executor, backoff_seconds=0)
         result = runner.run_task(task_id)
-        self.assertEqual(result["state"], "waiting_external")
+        self.assertEqual(result["state"], "retry_wait")
         self.assertEqual(len(calls), 1)
 
     def test_step_params_can_reference_previous_result(self):

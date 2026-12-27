@@ -105,22 +105,60 @@ Host-header allowlist. Run `python -m pytest -q -m "not live"` for offline tests
 
 ## SQLite task ledger
 
-`TaskRunner.run_task` keeps its existing signature. A direct caller of
-`TaskStore.claim_task` now gets a `TaskLease` or `None`. Pass the original
-lease to heartbeat, step, release and terminal operations. Each successful
-claim increments the task's epoch, even when the worker ID stays the same.
-On `LeaseLost`, stop writing and read the latest task snapshot.
+`TaskRunner.run_task` executes one pass. It renews the current lease every
+third of its duration during synchronous execution and verification. Each
+checkpoint commits with its event. If final publication fails, a new owner
+can finish from committed checkpoints.
 
-Each checkpoint commits with its event. If final publication rolls back,
-the next owner can finish from the committed checkpoints. Ledger writes
-are fenced, but a tool may still run more than once after a timeout.
-The runner renews at step boundaries. Size `lease_seconds` for the longest
-step including verification, and check external effects before replay.
+Only the host can enable replay. Give every worker on a ledger the same
+`replay_safe_tools` set, containing only side-effect-free tools or tools
+with their own idempotent recovery. The default is empty. A plan or a
+`retryable` tool response alone cannot authorize a replay.
 
-Stop old writers before upgrading. Opening the ledger adds
-`tasks.lease_epoch` with a default of zero and preserves existing events.
-Older writers cannot enforce the new lease checks. Run the standalone
-regression suite with `python -m unittest discover -s tests -p 'test_orchestration*.py'`.
+```python
+from contextlib import closing
+from rnaharness.orchestration import TaskRunner, TaskStore, check_cancelled, parse_plan
+
+
+def execute(tool, params):
+    check_cancelled()  # Call at safe stopping points in the executor's thread.
+    return {"ok": True, "data": params["value"]}
+
+
+plan = parse_plan({"goal": "demo", "steps": [
+    {"id": "a", "tool": "echo", "params": {"value": 42}},
+]})
+with closing(TaskStore("tasks.db", replay_safe_tools={"echo"})) as store:
+    task_id = store.create_task("session", plan, idempotency_key="demo-1")
+    result = TaskRunner(store, execute).run_task(task_id)
+```
+
+- A key is unique within this local database. Reusing it with a different
+  session, plan or task attempt limit raises `IdempotencyConflict`. JSON
+  object key order does not affect the comparison.
+- Call `runner.run_due()` from the scheduler, or call
+  `runner.serve_recovery(stop_event)` in a worker thread with a
+  `threading.Event`. Setting the event stops polling after the current task.
+  Neither entry point submits new work. They check expired grants and
+  `retry_wait` deadlines, skip completed steps and leave `waiting_external`
+  jobs alone. Opening a store starts no scheduler.
+- `store.request_cancel(task_id, reason="...")` cancels queued and backoff
+  work immediately. Running work stays `cancel_requested` until the worker
+  confirms it stopped. Let `CancelRequested` or `LeaseLost` unwind through
+  cleanup. A blocking executor without checkpoints must return on its own.
+- Check the external job and the event history for `unknown` tasks before
+  taking further action. These tasks never resume automatically. A timeout
+  cannot prove an external process stopped.
+
+Stop older writers before upgrading. Opening a ledger adds missing
+`lease_epoch`, `request_hash` and `cancel_reason` columns. Legacy requests
+are compared against the stored submission on key reuse. Only old waits
+with a recorded retry and a queued attempted step migrate to `retry_wait`.
+Direct callers must retain the original `TaskLease` from `claim_task`
+for all worker writes. Each successful claim gets a new epoch.
+
+Run the standalone tests with
+`python -m unittest discover -s tests -p 'test_orchestration*.py'`.
 
 ## Local Occamy kernel
 

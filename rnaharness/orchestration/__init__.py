@@ -3,13 +3,15 @@
 from .models import StepSpec, TaskPlan, TaskState
 from .planner import PlanError, parse_plan
 from .runner import TaskRunner
-from .store import TaskStore
+from .store import LeaseLost, TaskLease, TaskStore
 from .verifier import DefaultVerifier, Verification
 
 __all__ = [
     "DefaultVerifier",
+    "LeaseLost",
     "PlanError",
     "StepSpec",
+    "TaskLease",
     "TaskPlan",
     "TaskRunner",
     "TaskState",

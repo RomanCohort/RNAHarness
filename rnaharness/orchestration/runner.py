@@ -5,7 +5,7 @@ import time
 from typing import Any, Protocol
 
 from .models import StepSpec, TaskPlan
-from .store import TaskStore
+from .store import LeaseLost, TaskLease, TaskStore
 from .verifier import DefaultVerifier, Verification
 
 
@@ -35,71 +35,49 @@ class TaskRunner:
             raise KeyError(task_id)
         if task["state"] in {"done", "failed", "cancelled"}:
             return task
-        if not self.store.claim_task(task_id, worker_id, lease_seconds=lease_seconds):
+        lease = self.store.claim_task(task_id, worker_id, lease_seconds=lease_seconds)
+        if lease is None:
             return self.store.get_task(task_id) or task
         plan = TaskPlan.from_dict(task["plan"])
         try:
             for spec in plan.steps:
-                state = self._step_state(task_id, spec.id)
+                snapshot = self.store.get_task(task_id)
+                if snapshot is None:
+                    raise KeyError(task_id)
+                state = next(step["state"] for step in snapshot["steps"] if step["step_id"] == spec.id)
                 if state == "done":
                     continue
                 if state == "failed":
-                    self.store.fail_task(task_id, f"step failed: {spec.id}")
+                    self.store.fail_task(lease, f"step failed: {spec.id}")
                     break
-                done = self._run_step(task_id, spec, worker_id, lease_seconds)
-                if not done:
-                    step_state = self._step_state(task_id, spec.id)
-                    waiting_external = step_state == "queued"
-                    self.store.release_task(
-                        task_id,
-                        worker_id,
-                        waiting_external=waiting_external,
-                    )
-                    if not waiting_external:
-                        self.store.fail_task(task_id, f"step failed: {spec.id}")
+                if not self._run_step(lease, spec, snapshot, lease_seconds):
                     break
             else:
-                self.store.finish_task(task_id, {"task_id": task_id, "steps": len(plan.steps)})
-        except Exception as exc:
-            self.store.fail_task(task_id, f"{type(exc).__name__}: {exc}")
+                self.store.finish_task(lease, {"task_id": task_id, "steps": len(plan.steps)})
+        except LeaseLost:
+            # Expiry alone is sufficient. Never translate a stale reply into a failure.
+            pass
         return self.store.get_task(task_id) or task
 
-    def _step_state(self, task_id: str, step_id: str) -> str:
-        task = self.store.get_task(task_id) or {}
-        for step in task.get("steps", []):
-            if step["step_id"] == step_id:
-                return str(step["state"])
-        return "queued"
-
-    def _run_step(self, task_id: str, spec: StepSpec, worker_id: str, lease_seconds: int) -> bool:
-        self.store.heartbeat(task_id, worker_id, lease_seconds=lease_seconds)
-        attempt = self.store.increment_task_attempt(task_id)
-        self.store.set_step_state(task_id, spec.id, "running", attempt=attempt)
-        self.store.append_event(task_id, "tool.started", {"step": spec.id, "tool": spec.tool})
+    def _run_step(
+        self, lease: TaskLease, spec: StepSpec, snapshot: dict[str, Any], lease_seconds: int
+    ) -> bool:
+        attempt = self.store.start_step(lease, spec, lease_seconds=lease_seconds)
         try:
-            task = self.store.get_task(task_id) or {}
-            params = self._resolve_params(spec.params, task)
+            params = self._resolve_params(spec.params, snapshot)
             result = self.executor(spec.tool, params)
-            check: Verification = self.verifier.verify(spec, result)
-        except Exception as exc:
-            result = {"ok": False, "error": {"code": "EXECUTOR_EXCEPTION", "message": str(exc), "retryable": True}}
+            check = self.verifier.verify(spec, result)
+        except Exception as exc:  # noqa: BLE001 - tool implementations have no common error type
             check = Verification(False, "EXECUTOR_EXCEPTION", str(exc), True)
-        if check.ok:
-            self.store.set_step_state(task_id, spec.id, "done", result=result)
-            self.store.append_event(task_id, "tool.completed", {"step": spec.id, "tool": spec.tool})
-            return True
-        if check.retryable and attempt < spec.max_attempts:
-            self.store.set_step_state(
-                task_id,
-                spec.id,
-                "queued",
-                error=check.detail or check.code,
-                next_attempt_at=time.time() + self.backoff_seconds * attempt,
-            )
-            self.store.append_event(task_id, "tool.retry", {"step": spec.id, "code": check.code})
         else:
-            self.store.set_step_state(task_id, spec.id, "failed", error=check.detail or check.code)
-            self.store.append_event(task_id, "tool.failed", {"step": spec.id, "code": check.code})
+            if check.ok:
+                self.store.complete_step(lease, spec, result)
+                return True
+
+        retry_at = None
+        if check.retryable and attempt < spec.max_attempts:
+            retry_at = time.time() + self.backoff_seconds * attempt
+        self.store.reject_step(lease, spec, check.code, check.detail or check.code, retry_at=retry_at)
         return False
 
     @classmethod

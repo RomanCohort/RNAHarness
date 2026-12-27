@@ -103,6 +103,25 @@ Open WebUI tool-call telemetry collector / report script.
 `tests/test_medical_mcp.py` and `tests/test_mcp_transport_security.py` cover the unified MCP entrypoint and
 Host-header allowlist. Run `python -m pytest -q -m "not live"` for offline tests.
 
+## SQLite task ledger
+
+`TaskRunner.run_task` keeps its existing signature. A direct caller of
+`TaskStore.claim_task` now gets a `TaskLease` or `None`. Pass the original
+lease to heartbeat, step, release and terminal operations. Each successful
+claim increments the task's epoch, even when the worker ID stays the same.
+On `LeaseLost`, stop writing and read the latest task snapshot.
+
+Each checkpoint commits with its event. If final publication rolls back,
+the next owner can finish from the committed checkpoints. Ledger writes
+are fenced, but a tool may still run more than once after a timeout.
+The runner renews at step boundaries. Size `lease_seconds` for the longest
+step including verification, and check external effects before replay.
+
+Stop old writers before upgrading. Opening the ledger adds
+`tasks.lease_epoch` with a default of zero and preserves existing events.
+Older writers cannot enforce the new lease checks. Run the standalone
+regression suite with `python -m unittest discover -s tests -p 'test_orchestration*.py'`.
+
 ## Local Occamy kernel
 
 The gateway can run the bundled Occamy kernel instead of the `oh` CLI by setting `OPENHARNESS_CMD` to a Python executable and `OPENHARNESS_ARGS` to a JSON argument array containing `scripts/occamy_kernel.py`. Configure `OCCAMY_BASE` and `OCCAMY_MODEL` for the local OpenAI-compatible inference server. The kernel discovers available workers from their OpenAPI contracts and uses loopback endpoints. RhoFold PDB artifacts are surfaced only after a worker confirms a completed job.

@@ -7,6 +7,8 @@ import math
 import re
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from ..compute.scheduler import Node, Resources, choose
@@ -39,6 +41,34 @@ ON node_assignments(node_id) WHERE released_at IS NULL;
 CREATE TABLE IF NOT EXISTS node_audit (
     node_id TEXT NOT NULL REFERENCES compute_nodes, action TEXT NOT NULL, at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS worker_identities (
+    fingerprint BLOB PRIMARY KEY, node_id TEXT NOT NULL REFERENCES compute_nodes,
+    policy_version INTEGER NOT NULL, revoked_at REAL, UNIQUE(node_id,policy_version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_live_identity
+ON worker_identities(node_id) WHERE revoked_at IS NULL;
+CREATE TABLE IF NOT EXISTS worker_sessions (
+    session_id TEXT PRIMARY KEY, node_id TEXT NOT NULL, policy_version INTEGER NOT NULL,
+    registration_id TEXT NOT NULL, disconnect_id TEXT, UNIQUE(node_id,registration_id),
+    FOREIGN KEY(node_id,policy_version) REFERENCES worker_identities(node_id,policy_version)
+);
+CREATE TABLE IF NOT EXISTS worker_jobs (
+    session_id TEXT NOT NULL REFERENCES worker_sessions, claim_id TEXT NOT NULL,
+    task_id TEXT NOT NULL, epoch INTEGER NOT NULL, attempt_id INTEGER NOT NULL,
+    progress INTEGER NOT NULL DEFAULT 0, report_id TEXT, report_digest BLOB, final_state TEXT,
+    PRIMARY KEY(session_id,claim_id), UNIQUE(task_id,epoch), UNIQUE(session_id,report_id),
+    FOREIGN KEY(task_id,epoch) REFERENCES node_assignments(task_id,epoch)
+);
+-- An older local worker must not be able to impersonate an enrolled or revoked node.
+CREATE TRIGGER IF NOT EXISTS require_worker_identity BEFORE UPDATE OF session_id ON compute_nodes
+WHEN NEW.session_id IS NOT NULL AND EXISTS (SELECT 1 FROM worker_identities WHERE node_id=NEW.node_id)
+ AND NOT EXISTS (
+    SELECT 1 FROM worker_sessions JOIN worker_identities USING(node_id,policy_version)
+    WHERE node_id=NEW.node_id AND session_id=NEW.session_id AND revoked_at IS NULL
+ )
+BEGIN
+    SELECT RAISE(ABORT,'enrolled node requires an authenticated worker');
+END;
 -- Also reject a claim by an older writer that lacks the reservation hook.
 CREATE TRIGGER IF NOT EXISTS require_node_assignment BEFORE UPDATE OF lease_epoch ON tasks
 WHEN NEW.lease_epoch > OLD.lease_epoch AND EXISTS (SELECT 1 FROM compute_nodes)
@@ -158,36 +188,60 @@ class NodeRegistry:
         """Establish a fresh session. A previous process cannot renew this incarnation."""
         session = uuid.uuid4().hex
         with self._store._write() as now:
-            row = self._lookup(node_id)
-            if self._session or (row["expires_at"] or 0) > now or row["task_id"]:
-                raise ValueError("node already online or requires idle confirmation")
-            self._db.execute(
-                "UPDATE compute_nodes SET session_id=?,heartbeat_at=?,expires_at=? WHERE node_id=?",
-                (session, now, now + row["ttl_seconds"], node_id),
-            )
-            self._audit(node_id, "connected", now)
+            if self._db.execute("SELECT 1 FROM worker_identities WHERE node_id=?", (node_id,)).fetchone():
+                raise ValueError("enrolled node requires an authenticated worker")
+            ttl = self._connect(node_id, session, now)
         self.node_id, self._session = node_id, session
+        return ttl
+
+    def _connect(self, node_id: str, session: str, now: float) -> float:
+        row = self._lookup(node_id)
+        if self._session or (row["expires_at"] or 0) > now or row["task_id"]:
+            raise ValueError("node already online or requires idle confirmation")
+        self._db.execute(
+            "UPDATE compute_nodes SET session_id=?,heartbeat_at=?,expires_at=? WHERE node_id=?",
+            (session, now, now + row["ttl_seconds"], node_id),
+        )
+        self._audit(node_id, "connected", now)
         return row["ttl_seconds"]
 
     def pulse(self) -> None:
         with self._store._write() as now:
-            changed = self._db.execute(
-                """UPDATE compute_nodes SET heartbeat_at=?,expires_at=?+ttl_seconds
-                   WHERE node_id=? AND session_id=? AND expires_at>?""",
-                (now, now, self.node_id, self._session, now),
-            )
-            if not changed.rowcount:
-                raise LeaseLost("node session expired")
+            self._pulse(now)
+
+    def _pulse(self, now: float) -> None:
+        changed = self._db.execute(
+            """UPDATE compute_nodes SET heartbeat_at=?,expires_at=?+ttl_seconds
+               WHERE node_id=? AND session_id=? AND expires_at>?""",
+            (now, now, self.node_id, self._session, now),
+        )
+        if not changed.rowcount:
+            raise LeaseLost("node session expired")
 
     def disconnect(self) -> None:
         with self._store._write() as now:
-            changed = self._db.execute(
-                "UPDATE compute_nodes SET session_id=NULL,expires_at=NULL WHERE node_id=? AND session_id=?",
-                (self.node_id, self._session),
-            )
-            if changed.rowcount:
-                self._audit(self.node_id, "disconnected", now)
+            self._disconnect(now)
         self.node_id = self._session = None
+
+    def _disconnect(self, now: float) -> None:
+        changed = self._db.execute(
+            "UPDATE compute_nodes SET session_id=NULL,expires_at=NULL WHERE node_id=? AND session_id=?",
+            (self.node_id, self._session),
+        )
+        if changed.rowcount:
+            self._audit(self.node_id, "disconnected", now)
+
+    @contextmanager
+    def bound(self, node_id: str, session_id: str, now: float) -> Iterator[None]:
+        """Bind one authenticated call while the caller holds the store transaction lock."""
+        if self._session:
+            raise RuntimeError("node connection already in use")
+        self.node_id, self._session = node_id, session_id
+        try:
+            self.require_session(now)
+            yield
+        finally:
+            self.node_id = self._session = None
 
     @staticmethod
     def _node(row, now: float) -> Node:

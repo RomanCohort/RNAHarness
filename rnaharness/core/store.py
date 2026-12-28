@@ -68,10 +68,13 @@ CREATE TABLE IF NOT EXISTS artifacts (
 
 TASK_VIEW = f"""
 SELECT p.task_id,p.project_id,p.actor_id,p.input_ref,t.state,t.attempt,t.created_at,t.updated_at,
-       t.cancel_reason,t.lease_until,a.artifact_id,a.digest,n.node_id,{DEMAND}
+       t.cancel_reason,t.lease_until,a.artifact_id,a.digest,n.node_id,{DEMAND},
+       CASE WHEN t.state='done' THEN 100
+            WHEN t.state IN ('running','cancel_requested') THEN j.progress END AS progress_percent
 FROM project_tasks p JOIN tasks t USING(task_id) LEFT JOIN artifacts a USING(task_id)
 LEFT JOIN task_resources r USING(task_id)
 LEFT JOIN node_assignments n ON n.task_id=p.task_id AND n.epoch=COALESCE(a.epoch,t.lease_epoch)
+LEFT JOIN worker_jobs j ON j.task_id=p.task_id AND j.epoch=t.lease_epoch
 """
 
 
@@ -324,43 +327,49 @@ class ProjectStore(TaskStore):
             if not self._db.execute(UNCONFIRMED, (time.time(),)).fetchone():
                 return
         with self._write() as now:
-            for row in self._db.execute(UNCONFIRMED, (now,)).fetchall():
-                reason = (
-                    "worker did not confirm cancellation before expiry"
-                    if row["state"] == "cancel_requested"
-                    else "last attempt expired at its retry limit"
-                )
-                self._unknown(row["task_id"], reason, now)
+            self._reconcile_expired(now)
+
+    def _reconcile_expired(self, now: float) -> None:
+        for row in self._db.execute(UNCONFIRMED, (now,)).fetchall():
+            reason = (
+                "worker did not confirm cancellation before expiry"
+                if row["state"] == "cancel_requested"
+                else "last attempt expired at its retry limit"
+            )
+            self._unknown(row["task_id"], reason, now)
 
     def ready(self) -> list[str]:
         """Reconcile expired work and return only tasks admissible on this worker."""
         self._reconcile_unconfirmed()
         with self._read():
             now = time.time()
-            nodes = self.nodes.snapshot(now)
+            return self._ready(now)
+
+    def _ready(self, now: float) -> list[str]:
+        nodes = self.nodes.snapshot(now)
+        if nodes:
+            if self.nodes.node_id is None:
+                raise ValueError("registered nodes require worker --node-id")
+            self.nodes.require_session(now)
+        rows = self._db.execute(
+            f"""SELECT p.task_id,p.project_id,{DEMAND} FROM project_tasks p JOIN (
+                SELECT task_id,updated_at FROM tasks WHERE state='queued'
+                UNION ALL {DUE_TASKS}
+            ) q USING(task_id) JOIN tasks t USING(task_id) LEFT JOIN task_resources r USING(task_id)
+            WHERE t.state!='cancel_requested' ORDER BY q.updated_at,p.task_id""",
+            (now, now),
+        )
+        # Apply the batch limit after admission so a blocked queue prefix cannot starve other projects.
+        ready = []
+        for row in rows:
             if nodes:
-                if self.nodes.node_id is None:
-                    raise ValueError("registered nodes require worker --node-id")
-                self.nodes.require_session(now)
-            rows = self._db.execute(
-                f"""SELECT p.task_id,p.project_id,{DEMAND} FROM project_tasks p JOIN (
-                    SELECT task_id,updated_at FROM tasks WHERE state='queued'
-                    UNION ALL {DUE_TASKS}
-                ) q USING(task_id) JOIN tasks t USING(task_id) LEFT JOIN task_resources r USING(task_id)
-                WHERE t.state!='cancel_requested' ORDER BY q.updated_at,p.task_id""",
-                (now, now),
-            )
-            # Apply the batch limit after admission so a blocked queue prefix cannot starve other projects.
-            ready = []
-            for row in rows:
-                if nodes:
-                    request = Resources(row["cpu_cores"], row["gpu_count"])
-                    if choose(nodes, row["project_id"], request).node_id != self.nodes.node_id:
-                        continue
-                ready.append(row["task_id"])
-                if len(ready) == 32:
-                    break
-            return ready
+                request = Resources(row["cpu_cores"], row["gpu_count"])
+                if choose(nodes, row["project_id"], request).node_id != self.nodes.node_id:
+                    continue
+            ready.append(row["task_id"])
+            if len(ready) == 32:
+                break
+        return ready
 
     def checksum(self, tool: str, params: dict) -> dict:
         if tool != TOOL:

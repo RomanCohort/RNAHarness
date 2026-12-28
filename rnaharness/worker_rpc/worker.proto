@@ -1,0 +1,65 @@
+syntax = "proto3";
+
+package rnaharness.worker.v1;
+
+// The authenticated client certificate selects a pre-enrolled node.
+// Workers cannot declare projects, capacity, lease duration or a tool.
+service WorkerControl {
+  rpc Register(Registration) returns (Session);
+  rpc Claim(Call) returns (Job);
+  rpc Heartbeat(Pulse) returns (Control);
+  rpc Report(Result) returns (Control);
+  rpc Disconnect(Call) returns (Control);
+}
+
+message Registration {
+  string event_id = 1;
+}
+
+message Session {
+  string session_id = 1;
+  uint64 policy_version = 2;
+  uint32 heartbeat_ms = 3;
+}
+
+message Call {
+  string session_id = 1;
+  uint64 policy_version = 2;
+  string event_id = 3;
+}
+
+message Lease {
+  string task_id = 1;
+  uint64 epoch = 2;
+  uint32 attempt_id = 3;
+}
+
+// An absent lease means there is currently no work for this session.
+message Job {
+  Lease lease = 1;
+  bytes synthetic_input = 2;
+  uint32 cpu_cores = 3;
+  uint32 gpu_count = 4;
+  // Only on replay of a grant since cancelled. No input, acknowledge stopped.
+  bool cancel_requested = 5;
+}
+
+message Pulse {
+  Call call = 1;
+  Lease lease = 2;  // Omit when idle.
+  uint32 progress = 3;  // 0 to 99. Completion requires a verified result.
+}
+
+message Result {
+  Call call = 1;
+  Lease lease = 2;
+  oneof outcome {
+    bytes sha256 = 3;
+    bool stopped = 4;
+    bool failed = 5;
+  }
+}
+
+message Control {
+  string state = 1;
+}

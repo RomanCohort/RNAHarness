@@ -17,6 +17,7 @@ lab-mcp = "rnaharness.servers.lab_mcp:main"
 [project.optional-dependencies]
 core = ["fastapi>=0.115,<1", "httpx>=0.27,<1", "pydantic>=2,<3", "uvicorn>=0.34,<1"]
 research = ["mcp==1.30.0", "ViennaRNA==2.7.2"]
+worker = ["grpcio==1.86.1", "protobuf==7.37.1", "cryptography>=44,<52"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["rnaharness"]

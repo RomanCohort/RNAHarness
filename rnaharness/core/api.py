@@ -12,6 +12,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..compute.scheduler import Resources
 from ..orchestration import IdempotencyConflict
 from .store import (
     AccessDenied,
@@ -19,13 +20,14 @@ from .store import (
     CursorExpired,
     InvalidToken,
     ProjectStore,
+    UnsupportedResources,
 )
 
 
-class Resources(BaseModel):
+class ResourceRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    cpu_cores: int = Field(default=1, ge=1, le=1)
-    gpu_count: int = Field(default=0, ge=0, le=0)
+    cpu_cores: int = Field(default=1, ge=1, le=64)
+    gpu_count: int = Field(default=0, ge=0, le=1)
 
 
 class Submission(BaseModel):
@@ -34,7 +36,7 @@ class Submission(BaseModel):
     input_refs: list[Annotated[str, Field(pattern=r"^art_demo_[0-9]{3}@[0-9]+$", max_length=64)]] = Field(
         min_length=1, max_length=1
     )
-    resources: Resources = Field(default_factory=Resources)
+    resources: ResourceRequest = Field(default_factory=ResourceRequest)
     priority: Literal["P2"] = "P2"
     timeout_seconds: int = Field(default=300, ge=300, le=300)
 
@@ -61,8 +63,9 @@ def create_app(store: ProjectStore) -> FastAPI:
     async def not_found(request: Request, exc: AccessDenied):
         return JSONResponse({"error": "not_found"}, 404)
 
+    @app.exception_handler(UnsupportedResources)
     @app.exception_handler(RequestValidationError)
-    async def invalid_request(request: Request, exc: RequestValidationError):
+    async def invalid_request(request: Request, exc: RequestValidationError | UnsupportedResources):
         return JSONResponse({"error": "invalid_request"}, 422)
 
     @app.exception_handler(IdempotencyConflict)
@@ -79,7 +82,8 @@ def create_app(store: ProjectStore) -> FastAPI:
 
     @app.post("/v1/projects/{project}/tasks", status_code=202)
     def submit(project: str, body: Submission, token: Token, key: Key):
-        return {"task_id": store.submit(token, project, key, body.input_refs[0])}
+        resources = Resources(body.resources.cpu_cores, body.resources.gpu_count)
+        return {"task_id": store.submit(token, project, key, body.input_refs[0], resources=resources)}
 
     @app.get("/v1/projects/{project}/tasks")
     def snapshot(project: str, token: Token):

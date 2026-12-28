@@ -295,19 +295,26 @@ class TaskStore:
                 if step["attempt"] >= step["max_attempts"]:
                     self._unknown(task_id, "last attempt expired at its retry limit", now)
                     return None
-                if step["state"] == "running":
-                    # Only a new grant may restart a previously running step.
-                    self._db.execute(
-                        "UPDATE steps SET state='queued',updated_at=? WHERE task_id=? AND step_id=?",
-                        (now, task_id, step["step_id"]),
-                    )
             epoch = row["lease_epoch"] + 1
+            lease = TaskLease(task_id, worker_id, epoch)
+            if not self._admit(lease, now):
+                return None
+            if step and step["state"] == "running" and step["attempt"] > 0:
+                # Only a new grant may restart a previously running step.
+                self._db.execute(
+                    "UPDATE steps SET state='queued',updated_at=? WHERE task_id=? AND step_id=?",
+                    (now, task_id, step["step_id"]),
+                )
             self._db.execute(
                 """UPDATE tasks SET state='running', worker_id=?, lease_until=?,
                           lease_epoch=?, updated_at=? WHERE task_id=?""",
                 (worker_id, now + lease_seconds, epoch, now, task_id),
             )
-            return TaskLease(task_id, worker_id, epoch)
+            return lease
+
+    def _admit(self, lease: TaskLease, now: float) -> bool:
+        """Reserve any required resources in the claim transaction before changing state."""
+        return True
 
     def heartbeat(self, lease: TaskLease, *, lease_seconds: float = 120) -> None:
         _validate_lease(lease_seconds)

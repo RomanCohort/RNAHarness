@@ -103,6 +103,32 @@ class Stack:
     def run(self, *args):
         subprocess.run([*self.command, *args], cwd=ROOT, check=True, timeout=10)
 
+    def register(self, node, project="A", cost=100, ttl=3):
+        self.run(
+            "register-node",
+            node,
+            "--project",
+            project,
+            "--cpu-cores",
+            "4",
+            "--gpu-count",
+            "1",
+            "--cost-ms",
+            str(cost),
+            "--ttl-seconds",
+            str(ttl),
+        )
+
+    def wait_node(self, name, state):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            rows = json.loads(subprocess.check_output([*self.command, "nodes"], cwd=ROOT, timeout=5))
+            node = next(row for row in rows if row["node_id"] == name)
+            if node["state"] == state:
+                return node
+            time.sleep(0.05)
+        pytest.fail(f"expected {name} {state}, last state {node['state']}")
+
     def headers(self, actor="alice", **extra):
         return {"Authorization": "Bearer " + self.tokens[actor], **extra}
 
@@ -250,11 +276,18 @@ def test_restart_and_replay_to_verified_receipt(stack):
     assert stack.get(TASKS)["last_event_id"] == cursors[-1]
 
 
-def test_revocation_during_execution_stops_stream_and_protects_result(stack):
+@pytest.mark.parametrize("managed", [False, True], ids=["local", "managed"])
+def test_revocation_during_execution_stops_stream_and_protects_result(stack, managed):
+    command = [*stack.command, "worker", "--once", "--delay", "2"]
+    if managed:
+        stack.register("member-node")
+        command.extend(["--node-id", "member-node"])
     task = stack.submit()
-    worker = stack.start([*stack.command, "worker", "--once", "--delay", "2"])
+    worker = stack.start(command)
     with stack.events() as lines:
         read_event(lines, "task.created", task)
+        if managed:
+            read_event(lines, "task.assigned", task)
         read_event(lines, "tool.started", task)
         stack.run("revoke", "A", "alice")
         assert stack.get(task, "carol")["state"] == "running"
@@ -322,10 +355,20 @@ def test_worker_process_loss_is_recovered_once(stack):
     assert stack.get(TASKS)["last_event_id"] == cursor
 
 
-def test_concurrent_replays_with_two_local_workers(stack):
+@pytest.mark.parametrize("managed", [False, True], ids=["local", "managed"])
+def test_concurrent_replays_with_two_local_workers(stack, managed):
     """Single-machine exercise. Latency is diagnostic only, with no CI hardware target."""
+    body = dict(BODY)
+    if managed:
+        body["resources"] = {"cpu_cores": 2, "gpu_count": 1}
     for worker in ("one", "two"):
-        stack.start([*stack.command, "worker", "--worker-id", worker])
+        command = [*stack.command, "worker", "--worker-id", worker]
+        if managed:
+            stack.register(worker)
+            command.extend(["--node-id", worker, "--delay", "0.01"])
+        stack.start(command)
+        if managed:
+            stack.wait_node(worker, "available")
     gate = Barrier(20, timeout=15)
 
     def client(index):
@@ -335,7 +378,7 @@ def test_concurrent_replays_with_two_local_workers(stack):
             # Each client repeats one of its neighbour's keys.
             for key in [*range(index, 200, 20), (index + 1) % 20]:
                 started = time.monotonic()
-                response = http.post(TASKS, json=BODY, headers={"Idempotency-Key": f"load-{key}"})
+                response = http.post(TASKS, json=body, headers={"Idempotency-Key": f"load-{key}"})
                 elapsed = time.monotonic() - started
                 assert response.status_code == 202
                 samples.append((key, response.json()["task_id"], elapsed))
@@ -347,7 +390,7 @@ def test_concurrent_replays_with_two_local_workers(stack):
     assert len(results) == 220 and len(set(tasks.values())) == 200
     assert all(tasks[key] == task for key, task, _ in results)
     p95 = sorted(t for _, _, t in results)[math.ceil(0.95 * len(results)) - 1]
-    print(f"220 local submissions, p95 {p95 * 1000:.1f} ms")
+    print(f"220 submissions, {managed=}, p95 {p95 * 1000:.1f} ms")
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         rows = stack.get(TASKS)["tasks"]
@@ -361,9 +404,17 @@ def test_concurrent_replays_with_two_local_workers(stack):
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
         counts = db.execute("SELECT event_type,count(*),count(DISTINCT task_id) FROM events GROUP BY event_type")
-        assert sorted(counts) == [
-            (name, 200, 200) for name in ("task.completed", "task.created", "tool.completed", "tool.started")
-        ]
+        expected = ["task.completed", "task.created", "tool.completed", "tool.started"]
+        if managed:
+            expected.append("task.assigned")
+            assert db.execute(
+                "SELECT count(*),count(DISTINCT node_id),count(released_at) FROM node_assignments"
+            ).fetchone() == (200, 2, 200)
+            assert not db.execute(
+                """SELECT 1 FROM node_assignments a JOIN node_assignments b USING(node_id)
+                   WHERE a.rowid<b.rowid AND a.released_at>b.assigned_at LIMIT 1"""
+            ).fetchone()
+        assert sorted(counts) == [(name, 200, 200) for name in sorted(expected)]
 
 
 def test_switch_back_to_legacy_chat_uses_only_the_fake_kernel(stack):
@@ -396,3 +447,88 @@ def test_init_never_overwrites_local_credentials(stack):
     assert attempt.returncode and not attempt.stdout
     assert json.loads(stack.credentials.read_text(encoding="utf-8")) == stack.tokens
     assert stack.get(TASKS)["tasks"] == []
+
+
+def test_managed_selection_waits_for_an_authorized_idle_gpu(stack):
+    stack.register("fast", "B", cost=1)
+    stack.start([*stack.command, "worker", "--node-id", "fast"])
+    stack.wait_node("fast", "available")
+    gpu = {"cpu_cores": 2, "gpu_count": 1}
+    for invalid in ({"gpu_count": 2}, {"gpu_count": True}, {"cpu_cores": 0}, {"cpu_cores": 65}, {"node": "fast"}):
+        stack.submit(resources=invalid, status=422)
+    stack.submit(node_id="fast", status=422)
+    task = stack.submit(resources=gpu)
+    assert stack.get(task)["wait_reason"] == "no_authorized_node"
+    assert "fast" not in json.dumps(stack.get(TASKS))
+    stack.register("slow", cost=400)
+    assert stack.get(task)["wait_reason"] == "node_offline"
+    assert stack.submit(resources=gpu) == task
+    stack.submit(status=409, resources={"cpu_cores": 1, "gpu_count": 1})
+    stack.run("node-control", "slow", "gpu-busy")
+    stack.start([*stack.command, "worker", "--node-id", "slow"])
+    assert stack.wait_node("slow", "available")["gpu_busy"]
+    assert stack.get(task)["wait_reason"] == "gpu_busy"
+    assert stack.get(task)["attempt"] == 0
+    cpu = stack.submit("cpu-only")
+    assert stack.wait(cpu, "done")["node_id"] == "slow"
+    stack.run("node-control", "slow", "gpu-idle")
+    completed = stack.wait(task, "done")
+    assert completed["node_id"] == "slow"
+    lineage = stack.get("/v1/artifacts/" + completed["artifact_id"] + "/lineage")
+    assert lineage["node_id"] == lineage["publication_node_id"] == "slow"
+    assert lineage["resources"] == gpu
+    assert stack.http.get("/v1/nodes", headers=stack.headers()).status_code == 404
+
+
+def test_drain_blocks_new_claims_but_keeps_heartbeats_alive(stack):
+    stack.register("gpu", ttl=0.9)
+    stack.start([*stack.command, "worker", "--node-id", "gpu", "--delay", "2.5", "--lease-seconds", "0.9"])
+    task = stack.submit(resources={"gpu_count": 1})
+    stack.wait(task, "running")
+    pending = stack.submit("pending", resources={"gpu_count": 1})
+    assert stack.get(pending)["wait_reason"] == "node_busy"
+    stack.run("node-control", "gpu", "drain")
+    draining = stack.wait_node("gpu", "draining")
+    assert draining["task_id"] == task.split("/")[-1]
+    assert stack.wait(task, "done")["attempt"] == 1
+    assert stack.get(pending)["wait_reason"] == "node_draining"
+    assert stack.wait_node("gpu", "draining")["heartbeat_at"] > draining["heartbeat_at"]
+    stack.run("node-control", "gpu", "resume")
+    stack.wait(pending, "running")
+    assert stack.http.post(pending + "/cancel", headers=stack.headers()).status_code == 202
+    assert stack.wait(pending, "cancelled")["artifact_id"] is None
+    assert stack.wait_node("gpu", "available")["task_id"] is None
+
+
+def test_managed_worker_loss_reassigns_only_the_task(stack):
+    stack.register("old", cost=1, ttl=0.8)
+    stack.register("new", cost=10)
+    old = stack.start([*stack.command, "worker", "--node-id", "old", "--delay", "20", "--lease-seconds", "1.4"])
+    stack.wait_node("old", "available")
+    task = stack.submit(resources={"gpu_count": 1})
+    assert stack.wait(task, "running")["node_id"] == "old"
+    stop(old)
+    stack.start([*stack.command, "worker", "--node-id", "new"])
+    assert stack.wait_node("old", "quarantined")["task_id"] == task.split("/")[-1]
+    completed = stack.wait(task, "done")
+    assert completed["attempt"] == 2 and completed["node_id"] == "new"
+    assert not stack.wait_node("old", "quarantined")["online"]
+    with closing(sqlite3.connect(stack.db)) as db:
+        assert db.execute("SELECT node_id,epoch,release_reason FROM node_assignments ORDER BY epoch").fetchall() == [
+            ("old", 1, None),
+            ("new", 2, "done"),
+        ]
+    stack.run("node-control", "old", "confirm-idle")
+    assert stack.wait_node("old", "offline")["task_id"] is None
+    with stack.events() as lines:
+        for kind in (
+            "task.created",
+            "task.assigned",
+            "tool.started",
+            "task.assigned",
+            "tool.started",
+            "tool.completed",
+            "task.completed",
+        ):
+            cursor = read_event(lines, kind, task)
+    assert stack.get(TASKS)["last_event_id"] == cursor

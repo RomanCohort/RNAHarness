@@ -7,14 +7,21 @@ import json
 import math
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from threading import Event
 
-from ..orchestration import TaskRunner, check_cancelled
+from ..compute.scheduler import Resources
+from ..orchestration import LeaseLost, TaskRunner, check_cancelled
 from .store import ProjectStore
 
 
-def worker(store: ProjectStore, *, worker_id: str, delay: float, lease_seconds: float, once: bool) -> None:
+def worker(
+    store: ProjectStore, *, worker_id: str, delay: float, lease_seconds: float, once: bool, node_id: str | None = None
+) -> None:
+    stop = Event()
+
     def execute(tool: str, params: dict) -> dict:
         # Operator-only delay lets tests stop the process or cancel an active step.
         until = time.monotonic() + delay
@@ -23,15 +30,43 @@ def worker(store: ProjectStore, *, worker_id: str, delay: float, lease_seconds: 
             time.sleep(min(0.05, remaining))
         return store.checksum(tool, params)
 
-    runner = TaskRunner(store, execute)
-    while True:
-        pending = store.ready()
-        for task_id in pending:
-            runner.run_task(task_id, worker_id, lease_seconds=lease_seconds)
-        if once:
-            return
-        if not pending:
-            time.sleep(0.2)
+    def consume() -> None:
+        runner = TaskRunner(store, execute)
+        while not stop.is_set():
+            pending = store.ready()
+            for task_id in pending:
+                if stop.is_set():
+                    return
+                runner.run_task(task_id, worker_id, lease_seconds=lease_seconds)
+            if once:
+                return
+            if not pending:
+                stop.wait(0.2)
+
+    if node_id is None:
+        consume()
+        return
+
+    # Node liveness is independent of the per-task lease. Renew even when idle.
+    ttl = store.nodes.connect(node_id)
+
+    def renew_node() -> None:
+        try:
+            while not stop.wait(ttl / 3):
+                store.nodes.pulse()
+        finally:
+            stop.set()
+
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="node-heartbeat") as pool:
+            heartbeat = pool.submit(renew_node)
+            try:
+                consume()
+            finally:
+                stop.set()
+                heartbeat.result()
+    finally:
+        store.nodes.disconnect()
 
 
 def main() -> None:
@@ -48,7 +83,19 @@ def main() -> None:
             op.add_argument("role", choices=("member", "reader"))
     api = commands.add_parser("serve")
     api.add_argument("--port", type=int, default=8765)
+    register = commands.add_parser("register-node", help="enable managed admission on this local ledger")
+    register.add_argument("node_id")
+    register.add_argument("--project", action="append", required=True, help="allowed project, repeat for each")
+    register.add_argument("--cpu-cores", type=int, default=1)
+    register.add_argument("--gpu-count", type=int, default=0, choices=(0, 1), help="simulated GPUs")
+    register.add_argument("--cost-ms", type=int, default=100, help="operator estimate, lower is faster")
+    register.add_argument("--ttl-seconds", type=float, default=6)
+    control = commands.add_parser("node-control", help="change local availability or confirm a stranded slot is idle")
+    control.add_argument("node_id")
+    control.add_argument("action", choices=("drain", "resume", "gpu-busy", "gpu-idle", "confirm-idle"))
+    commands.add_parser("nodes", help="print local node status and active reservations")
     run = commands.add_parser("worker")
+    run.add_argument("--node-id", help="required once a node has been registered")
     run.add_argument("--worker-id", default="demo-local")
     run.add_argument("--delay", type=float, default=0)
     run.add_argument("--lease-seconds", type=float, default=30)
@@ -75,10 +122,32 @@ def main() -> None:
         elif args.command == "worker":
             if not (0 <= args.delay < 300 and math.isfinite(args.lease_seconds) and args.lease_seconds > 0):
                 parser.error("invalid worker timing")
-            worker(store, worker_id=args.worker_id, delay=args.delay, lease_seconds=args.lease_seconds, once=args.once)
+            try:
+                worker(
+                    store,
+                    worker_id=args.worker_id,
+                    node_id=args.node_id,
+                    delay=args.delay,
+                    lease_seconds=args.lease_seconds,
+                    once=args.once,
+                )
+            except (ValueError, LeaseLost) as exc:
+                parser.error(str(exc))
         else:
             try:
-                if args.command == "init-demo":
+                if args.command == "register-node":
+                    store.nodes.register(
+                        args.node_id,
+                        args.project,
+                        capacity=Resources(args.cpu_cores, args.gpu_count),
+                        cost_ms=args.cost_ms,
+                        ttl_seconds=args.ttl_seconds,
+                    )
+                elif args.command == "node-control":
+                    store.nodes.control(args.node_id, args.action)
+                elif args.command == "nodes":
+                    print(json.dumps(store.nodes.status()))
+                elif args.command == "init-demo":
                     if args.tokens_file is None:
                         print(json.dumps(store.bootstrap()))
                     else:

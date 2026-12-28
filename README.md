@@ -30,6 +30,11 @@ For a local project task with synthetic inputs, follow the
 mode uses a Python API, a separate worker and the SQLite ledger. It needs
 no model, API key or GPU. The default gateway still serves chat.
 
+The [two-node walkthrough](docs/NODE-SCHEDULING.zh-CN.md) runs two local
+worker processes against a separate demo ledger. It exercises project
+allowlists, simulated GPU admission, drain and recovery without touching
+physical devices.
+
 For a fresh Windows checkout with local demo data, a standalone ViennaRNA
 benchmark, and the WeChat and QQ channel adapters, start with
 [从仓库构建 RNAHarness](docs/BUILD.zh-CN.md).

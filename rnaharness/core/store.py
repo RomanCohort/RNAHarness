@@ -13,10 +13,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from ..compute.scheduler import Node, Resources, choose
 from ..orchestration import StepSpec, TaskLease, TaskPlan, TaskStore
 from ..orchestration.store import DUE_TASKS
+from .nodes import DEMAND, NodeRegistry
 
 TOOL = "demo.checksum"
+DEFAULT_RESOURCES = Resources()
 SCHEMA = """
 PRAGMA foreign_keys=ON;
 CREATE TABLE IF NOT EXISTS actors (
@@ -63,15 +66,31 @@ CREATE TABLE IF NOT EXISTS artifacts (
 );
 """
 
-TASK_VIEW = """
+TASK_VIEW = f"""
 SELECT p.task_id,p.project_id,p.actor_id,p.input_ref,t.state,t.attempt,t.created_at,t.updated_at,
-       t.cancel_reason,a.artifact_id,a.digest
+       t.cancel_reason,t.lease_until,a.artifact_id,a.digest,n.node_id,{DEMAND}
 FROM project_tasks p JOIN tasks t USING(task_id) LEFT JOIN artifacts a USING(task_id)
+LEFT JOIN task_resources r USING(task_id)
+LEFT JOIN node_assignments n ON n.task_id=p.task_id AND n.epoch=COALESCE(a.epoch,t.lease_epoch)
+"""
+
+
+# These terminal decisions never need a worker to load a plan or read a project input.
+UNCONFIRMED = """
+SELECT t.task_id,t.state FROM tasks t JOIN project_tasks p USING(task_id)
+WHERE t.state IN ('running','cancel_requested') AND t.lease_until<=?
+AND (t.state='cancel_requested' OR EXISTS (
+    SELECT 1 FROM steps s WHERE s.task_id=t.task_id AND s.state='running' AND s.attempt>=s.max_attempts
+)) LIMIT 32
 """
 
 
 class AccessDenied(Exception):
     """No visible record. Never include the requested ID or a token in the error."""
+
+
+class UnsupportedResources(ValueError):
+    pass
 
 
 class InvalidToken(Exception):
@@ -90,17 +109,28 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _task_view(row: sqlite3.Row, actor: str, role: str) -> dict:
-    state = row["state"]
+def _task_view(row: sqlite3.Row, actor: str, role: str, nodes: list[Node], now: float) -> dict:
+    fields = dict(row)
+    state = fields["state"]
+    lease_until = fields.pop("lease_until")
+    demand = Resources(fields.pop("cpu_cores"), fields.pop("gpu_count"))
+    reason = {
+        "retry_wait": "retry_backoff",
+        "cancel_requested": "waiting_for_cancellation_ack",
+        "unknown": "manual_review_required",
+    }.get(state)
+    if state == "queued":
+        reason = choose(nodes, row["project_id"], demand).wait_reason if nodes else None
+        reason = reason or "waiting_for_worker"
+    elif state == "running" and (
+        (lease_until or 0) <= now or any(n.node_id == row["node_id"] and n.quarantined for n in nodes)
+    ):
+        reason = "waiting_for_recovery"
     return {
-        **dict(row),
+        **fields,
+        "resources": demand.as_dict(),
         "can_cancel": role == "member" and actor == row["actor_id"] and state in ("queued", "running", "retry_wait"),
-        "wait_reason": {
-            "queued": "waiting_for_worker",
-            "retry_wait": "retry_backoff",
-            "cancel_requested": "waiting_for_cancellation_ack",
-            "unknown": "manual_review_required",
-        }.get(state),
+        "wait_reason": reason,
     }
 
 
@@ -109,6 +139,14 @@ class ProjectStore(TaskStore):
         super().__init__(path, replay_safe_tools={TOOL})
         self._db.executescript(SCHEMA)
         self._db.execute("PRAGMA synchronous=FULL")
+        self.nodes = NodeRegistry(self)
+
+    def _admit(self, lease: TaskLease, now: float) -> bool:
+        return self.nodes.admit(lease, now)
+
+    def _require_lease(self, lease: TaskLease, now: float, *, allow_cancel: bool = False) -> None:
+        super()._require_lease(lease, now, allow_cancel=allow_cancel)
+        self.nodes.require_assignment(lease, now)
 
     @contextmanager
     def _read(self) -> Iterator[None]:
@@ -173,7 +211,7 @@ class ProjectStore(TaskStore):
             raise AccessDenied
         return row
 
-    def submit(self, token: str, project: str, key: str, ref: str) -> str:
+    def submit(self, token: str, project: str, key: str, ref: str, *, resources: Resources = DEFAULT_RESOURCES) -> str:
         with self._write() as now:
             actor = self._actor(token)
             self._member(actor, project, compute=True)
@@ -188,7 +226,13 @@ class ProjectStore(TaskStore):
                    WHERE p.project_id=? AND p.actor_id=? AND p.key_digest=?""",
                 scope,
             ).fetchone()
-            plan = TaskPlan(TOOL, [StepSpec("checksum", TOOL, {"project": project, "ref": ref})])
+            # Keep the original plan hash for submissions made before node scheduling existed.
+            params: dict[str, Any] = {"project": project, "ref": ref}
+            if resources != DEFAULT_RESOURCES:
+                if not self.nodes.managed():
+                    raise UnsupportedResources
+                params["resources"] = resources.as_dict()
+            plan = TaskPlan(TOOL, [StepSpec("checksum", TOOL, params)])
             task_id = self._create_task(
                 session_id=json.dumps([project, actor]),
                 plan_json=json.dumps(plan.to_dict()),
@@ -200,6 +244,9 @@ class ProjectStore(TaskStore):
                 self._db.execute(
                     "INSERT INTO project_tasks VALUES (?,?,?,?,?)", (task_id, project, actor, ref, scope[2])
                 )
+                self._db.execute(
+                    "INSERT INTO task_resources VALUES (?,?,?)", (task_id, resources.cpu_cores, resources.gpu_count)
+                )
             return task_id
 
     def task(self, token: str, task_id: str) -> dict:
@@ -209,7 +256,8 @@ class ProjectStore(TaskStore):
             if not row:
                 raise AccessDenied
             grant = self._member(actor, row["project_id"])
-            return _task_view(row, actor, grant["role"])
+            now = time.time()
+            return _task_view(row, actor, grant["role"], self.nodes.snapshot(now), now)
 
     def cancel(self, token: str, task_id: str) -> str:
         with self._write() as now:
@@ -230,8 +278,10 @@ class ProjectStore(TaskStore):
             cursor = self._db.execute(
                 "SELECT event_id FROM project_events WHERE project_id=? ORDER BY seq DESC LIMIT 1", (project,)
             ).fetchone()
+            now = time.time()
+            nodes = self.nodes.snapshot(now)
             return {
-                "tasks": [_task_view(row, actor, grant["role"]) for row in tasks],
+                "tasks": [_task_view(row, actor, grant["role"], nodes, now) for row in tasks],
                 "last_event_id": cursor["event_id"] if cursor else "0",
             }
 
@@ -268,18 +318,49 @@ class ProjectStore(TaskStore):
                 )
             raise
 
-    def ready(self) -> list[str]:
-        """The durable queue is the set of eligible, project-owned ledger rows."""
+    def _reconcile_unconfirmed(self) -> None:
+        # Avoid taking the SQLite write lock on every idle poll. Verify again as the writer.
         with self._lock:
+            if not self._db.execute(UNCONFIRMED, (time.time(),)).fetchone():
+                return
+        with self._write() as now:
+            for row in self._db.execute(UNCONFIRMED, (now,)).fetchall():
+                reason = (
+                    "worker did not confirm cancellation before expiry"
+                    if row["state"] == "cancel_requested"
+                    else "last attempt expired at its retry limit"
+                )
+                self._unknown(row["task_id"], reason, now)
+
+    def ready(self) -> list[str]:
+        """Reconcile expired work and return only tasks admissible on this worker."""
+        self._reconcile_unconfirmed()
+        with self._read():
             now = time.time()
+            nodes = self.nodes.snapshot(now)
+            if nodes:
+                if self.nodes.node_id is None:
+                    raise ValueError("registered nodes require worker --node-id")
+                self.nodes.require_session(now)
             rows = self._db.execute(
-                f"""SELECT task_id FROM project_tasks JOIN (
+                f"""SELECT p.task_id,p.project_id,{DEMAND} FROM project_tasks p JOIN (
                     SELECT task_id,updated_at FROM tasks WHERE state='queued'
                     UNION ALL {DUE_TASKS}
-                ) USING(task_id) ORDER BY updated_at,task_id LIMIT 32""",
+                ) q USING(task_id) JOIN tasks t USING(task_id) LEFT JOIN task_resources r USING(task_id)
+                WHERE t.state!='cancel_requested' ORDER BY q.updated_at,p.task_id""",
                 (now, now),
-            ).fetchall()
-            return [row["task_id"] for row in rows]
+            )
+            # Apply the batch limit after admission so a blocked queue prefix cannot starve other projects.
+            ready = []
+            for row in rows:
+                if nodes:
+                    request = Resources(row["cpu_cores"], row["gpu_count"])
+                    if choose(nodes, row["project_id"], request).node_id != self.nodes.node_id:
+                        continue
+                ready.append(row["task_id"])
+                if len(ready) == 32:
+                    break
+            return ready
 
     def checksum(self, tool: str, params: dict) -> dict:
         if tool != TOOL:
@@ -351,10 +432,14 @@ class ProjectStore(TaskStore):
         with self._read():
             actor = self._actor(token)
             row = self._db.execute(
-                """SELECT p.project_id,p.actor_id,p.task_id,p.input_ref,a.artifact_id,a.digest,a.content,
+                f"""SELECT p.project_id,p.actor_id,p.task_id,p.input_ref,a.artifact_id,a.digest,a.content,
                           a.tool,a.tool_version,a.worker_id,a.epoch,a.executed_at,a.published_by,
-                          a.publication_epoch,a.published_at,t.created_at AS submitted_at,t.attempt
+                          a.publication_epoch,a.published_at,t.created_at AS submitted_at,t.attempt,
+                          execution.node_id,publisher.node_id AS publication_node_id,{DEMAND}
                    FROM artifacts a JOIN project_tasks p USING(task_id) JOIN tasks t USING(task_id)
+                   LEFT JOIN task_resources r USING(task_id)
+                   LEFT JOIN node_assignments execution ON execution.task_id=a.task_id AND execution.epoch=a.epoch
+                   LEFT JOIN node_assignments publisher ON publisher.task_id=a.task_id AND publisher.epoch=a.publication_epoch
                    WHERE a.artifact_id=? AND t.state='done'""",
                 (artifact_id,),
             ).fetchone()
@@ -362,6 +447,7 @@ class ProjectStore(TaskStore):
                 raise AccessDenied
             self._member(actor, row["project_id"])
             lineage = dict(row)
+            lineage["resources"] = {"cpu_cores": lineage.pop("cpu_cores"), "gpu_count": lineage.pop("gpu_count")}
             data = lineage.pop("content")
             if digest(data) != row["digest"]:
                 raise CorruptArtifact

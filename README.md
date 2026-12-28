@@ -35,6 +35,11 @@ worker processes against a separate demo ledger. It exercises project
 allowlists, simulated GPU admission, drain and recovery without touching
 physical devices.
 
+The [authenticated worker walkthrough](docs/WORKER-RPC.zh-CN.md) uses
+mutual TLS and a private gRPC endpoint. Each worker needs only its own
+credentials and the server address. The core keeps the SQLite ledger and
+verifies each synthetic checksum before publishing a receipt.
+
 For a fresh Windows checkout with local demo data, a standalone ViennaRNA
 benchmark, and the WeChat and QQ channel adapters, start with
 [从仓库构建 RNAHarness](docs/BUILD.zh-CN.md).

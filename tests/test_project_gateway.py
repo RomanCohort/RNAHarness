@@ -64,8 +64,8 @@ class Stack:
         for process in reversed(self.children):
             stop(process)
 
-    def start(self, command, *, env=None, port=None):
-        process = subprocess.Popen(command, env=env, cwd=ROOT)
+    def start(self, command, *, env=None, port=None, cwd=ROOT):
+        process = subprocess.Popen(command, env=env, cwd=cwd)
         self.children.append(process)
         if port is not None:
             deadline = time.monotonic() + 10
@@ -117,6 +117,68 @@ class Stack:
             str(cost),
             "--ttl-seconds",
             str(ttl),
+        )
+
+    def start_rpc(self, *nodes, lease_seconds=5):
+        pytest.importorskip("grpc", minversion="1.86.1")
+        pytest.importorskip("cryptography", minversion="44")
+        pytest.importorskip("google.protobuf", minversion="7.35.1")
+        self.rpc = [sys.executable, "-m", "rnaharness.worker_rpc"]
+        self.tls = self.db.parent / "tls"
+        init = [*self.rpc, "init-demo-tls", "--out", str(self.tls)]
+        for node in nodes:
+            init.extend(["--node", node])
+        subprocess.run(init, check=True, timeout=10, cwd=ROOT)
+        for node in nodes:
+            cert = self.tls / f"node-{node}" / "cert.pem"
+            subprocess.run(
+                [*self.rpc, "enroll", "--db", str(self.db), "--cert", str(cert)], check=True, timeout=10, cwd=ROOT
+            )
+        port = local_port()
+        self.target = f"127.0.0.1:{port}"
+        self.start(
+            [
+                *self.rpc,
+                "serve",
+                "--db",
+                str(self.db),
+                "--bind",
+                self.target,
+                "--tls-dir",
+                str(self.tls / "server"),
+                "--lease-seconds",
+                str(lease_seconds),
+            ],
+            port=port,
+        )
+
+    def rpc_worker(self, node, *args):
+        # Use only the worker's own credentials, with no application environment or SQLite access.
+        run_worker = """
+import runpy, sys
+def audit(event, args):
+    if event == "sqlite3.connect":
+        raise RuntimeError("worker attempted to open SQLite")
+sys.addaudithook(audit)
+sys.path.insert(0, sys.argv.pop(1))
+runpy.run_module("rnaharness.worker_rpc", run_name="__main__")
+"""
+        return self.start(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                run_worker,
+                str(ROOT),
+                "worker",
+                "--target",
+                self.target,
+                "--tls-dir",
+                ".",
+                *args,
+            ],
+            cwd=self.tls / f"node-{node}",
+            env={key: os.environ[key] for key in ("PATH", "SYSTEMROOT") if key in os.environ},
         )
 
     def wait_node(self, name, state):
@@ -355,18 +417,26 @@ def test_worker_process_loss_is_recovered_once(stack):
     assert stack.get(TASKS)["last_event_id"] == cursor
 
 
-@pytest.mark.parametrize("managed", [False, True], ids=["local", "managed"])
-def test_concurrent_replays_with_two_local_workers(stack, managed):
+@pytest.mark.parametrize("transport", ["local", "managed", "rpc"])
+def test_concurrent_replays_with_two_workers(stack, transport):
     """Single-machine exercise. Latency is diagnostic only, with no CI hardware target."""
     body = dict(BODY)
+    managed = transport != "local"
+    workers = ("one", "two")
     if managed:
         body["resources"] = {"cpu_cores": 2, "gpu_count": 1}
-    for worker in ("one", "two"):
-        command = [*stack.command, "worker", "--worker-id", worker]
-        if managed:
+        for worker in workers:
             stack.register(worker)
-            command.extend(["--node-id", worker, "--delay", "0.01"])
-        stack.start(command)
+    if transport == "rpc":
+        stack.start_rpc(*workers)
+    for worker in workers:
+        if transport == "rpc":
+            stack.rpc_worker(worker, "--delay", "0.01")
+        else:
+            command = [*stack.command, "worker", "--worker-id", worker]
+            if managed:
+                command.extend(["--node-id", worker, "--delay", "0.01"])
+            stack.start(command)
         if managed:
             stack.wait_node(worker, "available")
     gate = Barrier(20, timeout=15)
@@ -390,7 +460,7 @@ def test_concurrent_replays_with_two_local_workers(stack, managed):
     assert len(results) == 220 and len(set(tasks.values())) == 200
     assert all(tasks[key] == task for key, task, _ in results)
     p95 = sorted(t for _, _, t in results)[math.ceil(0.95 * len(results)) - 1]
-    print(f"220 submissions, {managed=}, p95 {p95 * 1000:.1f} ms")
+    print(f"220 submissions, {transport=}, p95 {p95 * 1000:.1f} ms")
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         rows = stack.get(TASKS)["tasks"]
@@ -414,6 +484,12 @@ def test_concurrent_replays_with_two_local_workers(stack, managed):
                 """SELECT 1 FROM node_assignments a JOIN node_assignments b USING(node_id)
                    WHERE a.rowid<b.rowid AND a.released_at>b.assigned_at LIMIT 1"""
             ).fetchone()
+        if transport == "rpc":
+            assert db.execute(
+                """SELECT count(*),count(DISTINCT report_id),count(DISTINCT session_id)
+                   FROM worker_jobs WHERE final_state='done'"""
+            ).fetchone() == (200, 200, 2)
+            counts = [entry for entry in counts if entry[0] != "tool.progress"]
         assert sorted(counts) == [(name, 200, 200) for name in sorted(expected)]
 
 
@@ -532,3 +608,62 @@ def test_managed_worker_loss_reassigns_only_the_task(stack):
         ):
             cursor = read_event(lines, kind, task)
     assert stack.get(TASKS)["last_event_id"] == cursor
+
+
+def test_rpc_worker_renews_without_ledger_access_and_acknowledges_cancellation(stack):
+    stack.register("remote", ttl=0.9)
+    stack.start_rpc("remote", lease_seconds=0.9)
+    assert stack.http.post("/rnaharness.worker.v1.WorkerControl/Register", headers=stack.headers()).status_code == 404
+    task = stack.submit(resources={"gpu_count": 1})
+    first = stack.rpc_worker("remote", "--once", "--delay", "2")
+    with stack.events() as lines:
+        for event in ("task.created", "task.assigned", "tool.started", "tool.progress"):
+            read_event(lines, event, task)
+    assert 0 < stack.get(task, "carol")["progress_percent"] < 100
+    stack.get(task, "bob", status=404)
+    assert first.wait(timeout=8) == 0
+    row = stack.get(task)
+    assert row["state"] == "done" and row["progress_percent"] == 100 and row["attempt"] == 1
+    artifact = "/v1/artifacts/" + row["artifact_id"]
+    assert stack.get(artifact)["sha256"] == hashlib.sha256(f"synthetic A {REF}\n".encode()).hexdigest()
+    trace = stack.get(artifact + "/lineage")
+    assert trace["node_id"] == trace["publication_node_id"] == "remote"
+    assert trace["worker_id"] == "rpc/remote"
+    assert stack.wait_node("remote", "offline")["task_id"] is None
+    cancelled = stack.submit("cancel")
+    second = stack.rpc_worker("remote", "--once", "--delay", "20")
+    stack.wait(cancelled, "running")
+    assert stack.http.post(cancelled + "/cancel", headers=stack.headers()).status_code == 202
+    assert second.wait(timeout=8) == 0
+    assert stack.wait(cancelled, "cancelled")["artifact_id"] is None
+    assert stack.wait_node("remote", "offline")["task_id"] is None
+
+
+@pytest.mark.parametrize("failure", ["terminate", "revoke"])
+def test_rpc_failover_keeps_the_original_slot_quarantined(stack, failure):
+    stack.register("old", cost=1, ttl=0.9)
+    stack.register("backup", cost=2)
+    stack.start_rpc("old", "backup", lease_seconds=1.4)
+    old = stack.rpc_worker("old", "--delay", "20")
+    stack.wait_node("old", "available")
+    task = stack.submit(resources={"gpu_count": 1})
+    assert stack.wait(task, "running")["node_id"] == "old"
+    if failure == "terminate":
+        stop(old)
+    else:
+        subprocess.run([*stack.rpc, "revoke", "--db", str(stack.db), "old"], check=True, timeout=10, cwd=ROOT)
+        assert old.wait(timeout=5) == 2
+    stack.rpc_worker("backup")
+    assert stack.wait_node("old", "quarantined")["task_id"] == task.split("/")[-1]
+    completed = stack.wait(task, "done")
+    assert completed["attempt"] == 2 and completed["node_id"] == "backup"
+    lineage = stack.get("/v1/artifacts/" + completed["artifact_id"] + "/lineage")
+    assert lineage["worker_id"] == "rpc/backup" and lineage["epoch"] == 2
+    with closing(sqlite3.connect(stack.db)) as db:
+        assert db.execute("SELECT epoch,final_state FROM worker_jobs ORDER BY epoch").fetchall() == [
+            (1, None),
+            (2, "done"),
+        ]
+        assert db.execute("SELECT COUNT(*) FROM artifacts").fetchone() == (1,)
+    stack.run("node-control", "old", "confirm-idle")
+    assert stack.wait_node("old", "offline")["task_id"] is None

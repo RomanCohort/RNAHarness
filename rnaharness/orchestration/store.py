@@ -272,45 +272,49 @@ class TaskStore:
         """Return a fresh grant or None. Keep this exact grant for all worker writes."""
         _validate_lease(lease_seconds)
         with self._write() as now:
-            row = self._db.execute(
-                "SELECT state,lease_until,lease_epoch FROM tasks WHERE task_id=?", (task_id,)
-            ).fetchone()
-            if not row or row["state"] not in ("queued", "running", "retry_wait", "cancel_requested"):
+            return self._claim_task(task_id, worker_id, lease_seconds, now)
+
+    def _claim_task(self, task_id: str, worker_id: str, lease_seconds: float, now: float) -> TaskLease | None:
+        """Claim inside a writer transaction shared with any transport-specific bookkeeping."""
+        row = self._db.execute(
+            "SELECT state,lease_until,lease_epoch FROM tasks WHERE task_id=?", (task_id,)
+        ).fetchone()
+        if not row or row["state"] not in ("queued", "running", "retry_wait", "cancel_requested"):
+            return None
+        if row["lease_until"] is not None and row["lease_until"] > now:
+            return None
+        if row["state"] == "cancel_requested":
+            self._unknown(task_id, "worker did not confirm cancellation before expiry", now)
+            return None
+        step = self._db.execute(
+            """SELECT step_id,state,tool,attempt,max_attempts,next_attempt_at FROM steps
+               WHERE task_id=? AND state!='done' ORDER BY rowid LIMIT 1""", (task_id,)
+        ).fetchone()
+        if row["state"] == "retry_wait" and (not step or step["next_attempt_at"] > now):
+            return None
+        if step and step["state"] in ("running", "queued") and step["attempt"] > 0:
+            if step["tool"] not in self._replay_safe_tools:
+                self._unknown(task_id, "check external effects before replay", now)
                 return None
-            if row["lease_until"] is not None and row["lease_until"] > now:
+            if step["attempt"] >= step["max_attempts"]:
+                self._unknown(task_id, "last attempt expired at its retry limit", now)
                 return None
-            if row["state"] == "cancel_requested":
-                self._unknown(task_id, "worker did not confirm cancellation before expiry", now)
-                return None
-            step = self._db.execute(
-                """SELECT step_id,state,tool,attempt,max_attempts,next_attempt_at FROM steps
-                   WHERE task_id=? AND state!='done' ORDER BY rowid LIMIT 1""", (task_id,)
-            ).fetchone()
-            if row["state"] == "retry_wait" and (not step or step["next_attempt_at"] > now):
-                return None
-            if step and step["state"] in ("running", "queued") and step["attempt"] > 0:
-                if step["tool"] not in self._replay_safe_tools:
-                    self._unknown(task_id, "check external effects before replay", now)
-                    return None
-                if step["attempt"] >= step["max_attempts"]:
-                    self._unknown(task_id, "last attempt expired at its retry limit", now)
-                    return None
-            epoch = row["lease_epoch"] + 1
-            lease = TaskLease(task_id, worker_id, epoch)
-            if not self._admit(lease, now):
-                return None
-            if step and step["state"] == "running" and step["attempt"] > 0:
-                # Only a new grant may restart a previously running step.
-                self._db.execute(
-                    "UPDATE steps SET state='queued',updated_at=? WHERE task_id=? AND step_id=?",
-                    (now, task_id, step["step_id"]),
-                )
+        epoch = row["lease_epoch"] + 1
+        lease = TaskLease(task_id, worker_id, epoch)
+        if not self._admit(lease, now):
+            return None
+        if step and step["state"] == "running" and step["attempt"] > 0:
+            # Only a new grant may restart a previously running step.
             self._db.execute(
-                """UPDATE tasks SET state='running', worker_id=?, lease_until=?,
-                          lease_epoch=?, updated_at=? WHERE task_id=?""",
-                (worker_id, now + lease_seconds, epoch, now, task_id),
+                "UPDATE steps SET state='queued',updated_at=? WHERE task_id=? AND step_id=?",
+                (now, task_id, step["step_id"]),
             )
-            return lease
+        self._db.execute(
+            """UPDATE tasks SET state='running', worker_id=?, lease_until=?,
+                      lease_epoch=?, updated_at=? WHERE task_id=?""",
+            (worker_id, now + lease_seconds, epoch, now, task_id),
+        )
+        return lease
 
     def _admit(self, lease: TaskLease, now: float) -> bool:
         """Reserve any required resources in the claim transaction before changing state."""
@@ -319,42 +323,51 @@ class TaskStore:
     def heartbeat(self, lease: TaskLease, *, lease_seconds: float = 120) -> None:
         _validate_lease(lease_seconds)
         with self._write(lease, allow_cancel=True) as now:
-            self._db.execute(
-                "UPDATE tasks SET lease_until=?, updated_at=? WHERE task_id=?",
-                (now + lease_seconds, now, lease.task_id),
-            )
+            self._heartbeat(lease, lease_seconds, now)
+
+    def _heartbeat(self, lease: TaskLease, lease_seconds: float, now: float) -> None:
+        self._db.execute(
+            "UPDATE tasks SET lease_until=?, updated_at=? WHERE task_id=?",
+            (now + lease_seconds, now, lease.task_id),
+        )
 
     def start_step(self, lease: TaskLease, step: StepSpec, *, lease_seconds: float = 120) -> int:
         _validate_lease(lease_seconds)
         with self._write(lease) as now:
-            self._db.execute(
-                "UPDATE tasks SET lease_until=?, attempt=attempt+1, updated_at=? WHERE task_id=?",
-                (now + lease_seconds, now, lease.task_id),
-            )
-            changed = self._db.execute(
-                """UPDATE steps SET state='running', attempt=attempt+1, error=NULL,
-                          next_attempt_at=0, updated_at=?
-                   WHERE task_id=? AND step_id=? AND tool=? AND state='queued' AND attempt<max_attempts""",
-                (now, lease.task_id, step.id, step.tool),
-            )
-            if changed.rowcount != 1:
-                raise ValueError(f"step cannot be started: {step.id}")
-            row = self._db.execute(
-                "SELECT attempt FROM steps WHERE task_id=? AND step_id=?", (lease.task_id, step.id)
-            ).fetchone()
-            self._event(lease, "tool.started", {"step": step.id, "tool": step.tool}, now)
-            return int(row["attempt"])
+            return self._start_step(lease, step, lease_seconds, now)
+
+    def _start_step(self, lease: TaskLease, step: StepSpec, lease_seconds: float, now: float) -> int:
+        self._db.execute(
+            "UPDATE tasks SET lease_until=?, attempt=attempt+1, updated_at=? WHERE task_id=?",
+            (now + lease_seconds, now, lease.task_id),
+        )
+        changed = self._db.execute(
+            """UPDATE steps SET state='running', attempt=attempt+1, error=NULL,
+                      next_attempt_at=0, updated_at=?
+               WHERE task_id=? AND step_id=? AND tool=? AND state='queued' AND attempt<max_attempts""",
+            (now, lease.task_id, step.id, step.tool),
+        )
+        if changed.rowcount != 1:
+            raise ValueError(f"step cannot be started: {step.id}")
+        row = self._db.execute(
+            "SELECT attempt FROM steps WHERE task_id=? AND step_id=?", (lease.task_id, step.id)
+        ).fetchone()
+        self._event(lease, "tool.started", {"step": step.id, "tool": step.tool}, now)
+        return int(row["attempt"])
 
     def complete_step(self, lease: TaskLease, step: StepSpec, result: Any) -> None:
         with self._write(lease) as now:
-            changed = self._db.execute(
-                """UPDATE steps SET state='done', result_json=?, error=NULL, updated_at=?
-                   WHERE task_id=? AND step_id=? AND state='running'""",
-                (json.dumps(result, ensure_ascii=False, default=str), now, lease.task_id, step.id),
-            )
-            if changed.rowcount != 1:
-                raise ValueError(f"step is not running: {step.id}")
-            self._event(lease, "tool.completed", {"step": step.id, "tool": step.tool}, now)
+            self._complete_step(lease, step, result, now)
+
+    def _complete_step(self, lease: TaskLease, step: StepSpec, result: Any, now: float) -> None:
+        changed = self._db.execute(
+            """UPDATE steps SET state='done', result_json=?, error=NULL, updated_at=?
+               WHERE task_id=? AND step_id=? AND state='running'""",
+            (json.dumps(result, ensure_ascii=False, default=str), now, lease.task_id, step.id),
+        )
+        if changed.rowcount != 1:
+            raise ValueError(f"step is not running: {step.id}")
+        self._event(lease, "tool.completed", {"step": step.id, "tool": step.tool}, now)
 
     def reject_step(
         self, lease: TaskLease, step: StepSpec, code: str, error: str, *, retry_at: float | None = None
@@ -363,42 +376,50 @@ class TaskStore:
         if retry_at is not None and not math.isfinite(retry_at):
             raise ValueError("retry_at must be finite")
         with self._write(lease, allow_cancel=True) as now:
-            active = self._db.execute(
-                """SELECT s.tool,s.attempt,s.max_attempts,t.state AS task_state
-                   FROM steps s JOIN tasks t ON t.task_id=s.task_id
-                   WHERE s.task_id=? AND s.step_id=? AND s.state='running'""",
-                (lease.task_id, step.id),
-            ).fetchone()
-            if not active:
-                raise ValueError(f"step is not running: {step.id}")
-            # An ambiguous external result cannot serve as a cancellation acknowledgement.
-            if retry_at is not None and active["tool"] not in self._replay_safe_tools:
-                self._unknown(lease.task_id, f"{code}: check external effects before replay", now, lease)
-                return
-            if active["task_state"] == "cancel_requested":
-                raise CancelRequested(lease.task_id)
-            retry = retry_at is not None and active["attempt"] < active["max_attempts"]
-            self._db.execute(
-                """UPDATE steps SET state=?, error=?, next_attempt_at=?, updated_at=?
-                   WHERE task_id=? AND step_id=? AND state='running'""",
-                ("queued" if retry else "failed", error[:2000], retry_at if retry else 0, now, lease.task_id, step.id),
-            )
-            payload = {"step": step.id, "code": code, "attempt": active["attempt"]}
-            if retry:
-                payload["next_attempt_at"] = retry_at
-            self._event(lease, "tool.retry" if retry else "tool.failed", payload, now)
-            if retry:
-                self._release(lease.task_id, TaskState.RETRY_WAIT, now)
-            else:
-                self._fail(lease, f"step failed: {step.id}", now)
+            self._reject_step(lease, step, code, error, retry_at, now)
+
+    def _reject_step(
+        self, lease: TaskLease, step: StepSpec, code: str, error: str, retry_at: float | None, now: float
+    ) -> None:
+        active = self._db.execute(
+            """SELECT s.tool,s.attempt,s.max_attempts,t.state AS task_state
+               FROM steps s JOIN tasks t ON t.task_id=s.task_id
+               WHERE s.task_id=? AND s.step_id=? AND s.state='running'""",
+            (lease.task_id, step.id),
+        ).fetchone()
+        if not active:
+            raise ValueError(f"step is not running: {step.id}")
+        # An ambiguous external result cannot serve as a cancellation acknowledgement.
+        if retry_at is not None and active["tool"] not in self._replay_safe_tools:
+            self._unknown(lease.task_id, f"{code}: check external effects before replay", now, lease)
+            return
+        if active["task_state"] == "cancel_requested":
+            raise CancelRequested(lease.task_id)
+        retry = retry_at is not None and active["attempt"] < active["max_attempts"]
+        self._db.execute(
+            """UPDATE steps SET state=?, error=?, next_attempt_at=?, updated_at=?
+               WHERE task_id=? AND step_id=? AND state='running'""",
+            ("queued" if retry else "failed", error[:2000], retry_at if retry else 0, now, lease.task_id, step.id),
+        )
+        payload = {"step": step.id, "code": code, "attempt": active["attempt"]}
+        if retry:
+            payload["next_attempt_at"] = retry_at
+        self._event(lease, "tool.retry" if retry else "tool.failed", payload, now)
+        if retry:
+            self._release(lease.task_id, TaskState.RETRY_WAIT, now)
+        else:
+            self._fail(lease, f"step failed: {step.id}", now)
 
     def finish_task(self, lease: TaskLease, result: Any) -> None:
         with self._write(lease) as now:
-            if self._db.execute(
-                "SELECT 1 FROM steps WHERE task_id=? AND state!='done' LIMIT 1", (lease.task_id,)
-            ).fetchone():
-                raise ValueError("cannot finish a task with incomplete steps")
-            self._publish(lease, result, now)
+            self._finish_task(lease, result, now)
+
+    def _finish_task(self, lease: TaskLease, result: Any, now: float) -> None:
+        if self._db.execute(
+            "SELECT 1 FROM steps WHERE task_id=? AND state!='done' LIMIT 1", (lease.task_id,)
+        ).fetchone():
+            raise ValueError("cannot finish a task with incomplete steps")
+        self._publish(lease, result, now)
 
     def _publish(self, lease: TaskLease, result: Any, now: float) -> None:
         """Publish inside the fenced transaction, together with any domain-specific records."""

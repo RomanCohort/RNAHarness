@@ -10,6 +10,7 @@ from pathlib import Path
 
 import grpc
 
+from ..core.artifacts import StorageUnavailable
 from ..orchestration import LeaseLost
 from . import worker_pb2_grpc as service
 from .ledger import Conflict, WorkerLedger
@@ -39,6 +40,8 @@ class WorkerControl(service.WorkerControlServicer):
             context.abort(grpc.StatusCode.ALREADY_EXISTS, "conflicting registration or event")
         except ValueError:
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid worker message")
+        except StorageUnavailable:
+            context.abort(grpc.StatusCode.UNAVAILABLE, "artifact storage unavailable")
         except sqlite3.Error:
             context.abort(grpc.StatusCode.UNAVAILABLE, "ledger unavailable")
 

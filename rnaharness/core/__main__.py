@@ -14,6 +14,7 @@ from threading import Event
 
 from ..compute.scheduler import Resources
 from ..orchestration import LeaseLost, TaskRunner, check_cancelled
+from .artifacts import CorruptArtifact, StorageUnavailable
 from .store import ProjectStore
 
 
@@ -81,6 +82,14 @@ def main() -> None:
         op.add_argument("actor")
         if command == "grant":
             op.add_argument("role", choices=("member", "reader"))
+    access = commands.add_parser("artifact-access", help="control receipt and lineage access separately from tasks")
+    access.add_argument("project")
+    access.add_argument("actor")
+    access.add_argument("access", choices=("allow", "deny"))
+    migrate = commands.add_parser("migrate-artifacts", help="move a batch of old inline receipts to private files")
+    migrate.add_argument("--limit", type=int, default=100)
+    check = commands.add_parser("check-artifacts", help="verify published receipts and count unreferenced objects")
+    check.add_argument("--remove-orphans", action="store_true", help="remove only this ledger's unreferenced files")
     api = commands.add_parser("serve")
     api.add_argument("--port", type=int, default=8765)
     register = commands.add_parser("register-node", help="enable managed admission on this local ledger")
@@ -131,11 +140,22 @@ def main() -> None:
                     lease_seconds=args.lease_seconds,
                     once=args.once,
                 )
+            except StorageUnavailable:
+                parser.error("artifact storage unavailable, publication was not committed")
             except (ValueError, LeaseLost) as exc:
                 parser.error(str(exc))
         else:
             try:
-                if args.command == "register-node":
+                if args.command == "artifact-access":
+                    store.set_artifact_access(args.project, args.actor, allow=args.access == "allow")
+                elif args.command == "migrate-artifacts":
+                    print(json.dumps({"migrated": store.migrate_artifacts(args.limit)}))
+                elif args.command == "check-artifacts":
+                    result = store.check_artifacts(remove_orphans=args.remove_orphans)
+                    print(json.dumps(result))
+                    if result["damaged"]:
+                        raise SystemExit(1)
+                elif args.command == "register-node":
                     store.nodes.register(
                         args.node_id,
                         args.project,
@@ -155,6 +175,8 @@ def main() -> None:
                             json.dump(store.bootstrap(), out)
                 else:
                     store.set_role(args.project, args.actor, getattr(args, "role", None))
+            except (CorruptArtifact, StorageUnavailable):
+                parser.error("artifact storage or integrity check failed")
             except (OSError, ValueError) as exc:
                 parser.error(str(exc))
 

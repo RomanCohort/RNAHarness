@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import secrets
 import sqlite3
@@ -16,6 +15,13 @@ from typing import Any
 from ..compute.scheduler import Node, Resources, choose
 from ..orchestration import StepSpec, TaskLease, TaskPlan, TaskStore
 from ..orchestration.store import DUE_TASKS
+from .artifacts import (
+    CorruptArtifact,
+    LocalArtifactStore,
+    StorageUnavailable,
+    digest,
+    verify,
+)
 from .nodes import DEMAND, NodeRegistry
 
 TOOL = "demo.checksum"
@@ -64,6 +70,39 @@ CREATE TABLE IF NOT EXISTS artifacts (
     worker_id TEXT NOT NULL, epoch INTEGER NOT NULL, executed_at REAL NOT NULL,
     published_by TEXT NOT NULL, publication_epoch INTEGER NOT NULL, published_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS artifact_namespace (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), namespace TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS artifact_audit (
+    actor_id TEXT NOT NULL REFERENCES actors, artifact_id TEXT REFERENCES artifacts,
+    operation TEXT NOT NULL, outcome TEXT NOT NULL, at REAL NOT NULL
+);
+"""
+
+# Keep missing input mappings visible to integrity checks and garbage collection.
+# The server only accepts the one canonical receipt for a versioned demo input.
+RECEIPT_SOURCE = """
+SELECT a.artifact_id,a.content,a.storage_ref,a.digest,a.size_bytes,a.version,
+       p.input_ref,p.project_id,i.content AS original
+FROM artifacts a
+LEFT JOIN project_tasks p ON p.task_id=a.task_id
+LEFT JOIN project_inputs i ON i.project_id=p.project_id AND i.input_ref=p.input_ref
+"""
+
+# Only these columns may be returned to a project client, including on a fresh
+# authorization check after a slow object read.
+LINEAGE = f"""
+SELECT p.project_id,p.actor_id,p.task_id,p.input_ref,a.artifact_id,a.digest,a.size_bytes,a.version,
+       a.tool,a.tool_version,a.worker_id,a.epoch,a.executed_at,a.published_by,
+       a.publication_epoch,a.published_at,t.created_at AS submitted_at,t.attempt,
+       execution.node_id,publisher.node_id AS publication_node_id,{DEMAND}
+FROM artifacts a JOIN project_tasks p USING(task_id) JOIN tasks t USING(task_id)
+JOIN memberships m ON m.project_id=p.project_id
+LEFT JOIN task_resources r USING(task_id)
+LEFT JOIN node_assignments execution ON execution.task_id=a.task_id AND execution.epoch=a.epoch
+LEFT JOIN node_assignments publisher ON publisher.task_id=a.task_id AND publisher.epoch=a.publication_epoch
+WHERE a.artifact_id=? AND m.actor_id=? AND m.artifact_grant_id=? AND p.project_id=?
+  AND a.digest=? AND a.version=? AND a.size_bytes=? AND t.state='done'
 """
 
 TASK_VIEW = f"""
@@ -104,16 +143,10 @@ class CursorExpired(Exception):
     pass
 
 
-class CorruptArtifact(Exception):
-    pass
-
-
-def digest(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def _task_view(row: sqlite3.Row, actor: str, role: str, nodes: list[Node], now: float) -> dict:
+def _task_view(row: sqlite3.Row, actor: str, grant: sqlite3.Row, nodes: list[Node], now: float) -> dict:
     fields = dict(row)
+    if grant["artifact_grant_id"] is None:
+        fields["artifact_id"] = fields["digest"] = None
     state = fields["state"]
     lease_until = fields.pop("lease_until")
     demand = Resources(fields.pop("cpu_cores"), fields.pop("gpu_count"))
@@ -132,7 +165,9 @@ def _task_view(row: sqlite3.Row, actor: str, role: str, nodes: list[Node], now: 
     return {
         **fields,
         "resources": demand.as_dict(),
-        "can_cancel": role == "member" and actor == row["actor_id"] and state in ("queued", "running", "retry_wait"),
+        "can_cancel": grant["role"] == "member"
+        and actor == row["actor_id"]
+        and state in ("queued", "running", "retry_wait"),
         "wait_reason": reason,
     }
 
@@ -143,6 +178,23 @@ class ProjectStore(TaskStore):
         self._db.executescript(SCHEMA)
         self._db.execute("PRAGMA synchronous=FULL")
         self.nodes = NodeRegistry(self)
+        self.files = self._artifact_store()
+
+    def _artifact_store(self) -> LocalArtifactStore:
+        # Additive upgrade. Old receipts remain readable until the operator migrates them.
+        with self._write():
+            if "artifact_grant_id" not in {r["name"] for r in self._db.execute("PRAGMA table_info(memberships)")}:
+                self._db.execute("ALTER TABLE memberships ADD COLUMN artifact_grant_id TEXT")
+                self._db.execute("UPDATE memberships SET artifact_grant_id=grant_id")
+            if "storage_ref" not in {r["name"] for r in self._db.execute("PRAGMA table_info(artifacts)")}:
+                self._db.execute("ALTER TABLE artifacts ADD COLUMN storage_ref TEXT")
+                self._db.execute("ALTER TABLE artifacts ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0")
+                self._db.execute("ALTER TABLE artifacts ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
+                self._db.execute("UPDATE artifacts SET size_bytes=length(content)")
+            self._db.execute("CREATE UNIQUE INDEX IF NOT EXISTS one_object_per_receipt ON artifacts(storage_ref)")
+            self._db.execute("INSERT OR IGNORE INTO artifact_namespace VALUES (1,lower(hex(randomblob(16))))")
+            namespace = self._db.execute("SELECT namespace FROM artifact_namespace WHERE singleton=1").fetchone()[0]
+        return LocalArtifactStore(self.db_path, namespace)
 
     def _admit(self, lease: TaskLease, now: float) -> bool:
         return self.nodes.admit(lease, now)
@@ -177,9 +229,9 @@ class ProjectStore(TaskStore):
                         "INSERT INTO project_inputs VALUES (?,?,?)",
                         (project, ref, f"synthetic {project} {ref}\n".encode()),
                     )
-            self._grant("A", "alice", "member", now)
-            self._grant("B", "bob", "member", now)
-            self._grant("A", "carol", "reader", now)
+            self._grant("A", "alice", "member", now, artifacts=True)
+            self._grant("B", "bob", "member", now, artifacts=True)
+            self._grant("A", "carol", "reader", now, artifacts=True)
         return tokens
 
     def set_role(self, project: str, actor: str, role: str | None) -> None:
@@ -191,12 +243,28 @@ class ProjectStore(TaskStore):
                 raise ValueError("unknown project")
             self._grant(project, actor, role, now)
 
-    def _grant(self, project: str, actor: str, role: str | None, now: float) -> None:
+    def set_artifact_access(self, project: str, actor: str, *, allow: bool) -> None:
+        """A separate operator grant for receipt bytes and their lineage, scoped to a membership."""
+        if type(allow) is not bool:
+            raise ValueError("an explicit allow or deny decision is required")
+        with self._write() as now:
+            changed = self._db.execute(
+                "UPDATE memberships SET artifact_grant_id=? WHERE project_id=? AND actor_id=?",
+                (uuid.uuid4().hex if allow else None, project, actor),
+            )
+            if not changed.rowcount:
+                raise ValueError("artifact access requires a current project membership")
+            action = "artifacts_allowed" if allow else "artifacts_denied"
+            self._db.execute("INSERT INTO project_audit VALUES (?,?,?,?,NULL)", (project, actor, action, now))
+
+    def _grant(self, project: str, actor: str, role: str | None, now: float, *, artifacts: bool = False) -> None:
         if role is None:
             self._db.execute("DELETE FROM memberships WHERE project_id=? AND actor_id=?", (project, actor))
         else:
             self._db.execute(
-                "INSERT OR REPLACE INTO memberships VALUES (?,?,?,?)", (project, actor, role, uuid.uuid4().hex)
+                """INSERT OR REPLACE INTO memberships(project_id,actor_id,role,grant_id,artifact_grant_id)
+                   VALUES (?,?,?,?,?)""",
+                (project, actor, role, uuid.uuid4().hex, uuid.uuid4().hex if artifacts else None),
             )
         self._db.execute("INSERT INTO project_audit VALUES (?,?,?,?,NULL)", (project, actor, role or "revoked", now))
 
@@ -208,7 +276,8 @@ class ProjectStore(TaskStore):
 
     def _member(self, actor: str, project: str, *, compute: bool = False) -> sqlite3.Row:
         row = self._db.execute(
-            "SELECT role,grant_id FROM memberships WHERE actor_id=? AND project_id=?", (actor, project)
+            "SELECT role,grant_id,artifact_grant_id FROM memberships WHERE actor_id=? AND project_id=?",
+            (actor, project),
         ).fetchone()
         if not row or (compute and row["role"] != "member"):
             raise AccessDenied
@@ -260,7 +329,7 @@ class ProjectStore(TaskStore):
                 raise AccessDenied
             grant = self._member(actor, row["project_id"])
             now = time.time()
-            return _task_view(row, actor, grant["role"], self.nodes.snapshot(now), now)
+            return _task_view(row, actor, grant, self.nodes.snapshot(now), now)
 
     def cancel(self, token: str, task_id: str) -> str:
         with self._write() as now:
@@ -284,7 +353,7 @@ class ProjectStore(TaskStore):
             now = time.time()
             nodes = self.nodes.snapshot(now)
             return {
-                "tasks": [_task_view(row, actor, grant["role"], nodes, now) for row in tasks],
+                "tasks": [_task_view(row, actor, grant, nodes, now) for row in tasks],
                 "last_event_id": cursor["event_id"] if cursor else "0",
             }
 
@@ -385,6 +454,12 @@ class ProjectStore(TaskStore):
                 "data": {"input_ref": params["ref"], "sha256": digest(row["content"])},
             }
 
+    def _install_receipt(self, data: bytes, checksum: str) -> str:
+        # Only the first publication may create the directory. If it goes missing
+        # after a successful commit, stop writing until the operator restores it.
+        existing = self._db.execute("SELECT 1 FROM artifacts WHERE storage_ref IS NOT NULL LIMIT 1").fetchone()
+        return self.files.put(data, checksum, create=existing is None)
+
     def _publish(self, lease: TaskLease, result: Any, now: float) -> None:
         # Accepted work belongs to the project. Revoking a member cuts off reads,
         # including open streams, without redirecting the receipt to a personal account.
@@ -413,13 +488,21 @@ class ProjectStore(TaskStore):
             return
         content = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
         artifact_id = uuid.uuid4().hex
+        checksum = digest(content)
+        ref = self._install_receipt(content, checksum)
+        # A slow file sync can cross a lease or node deadline. Never publish a stale grant.
+        now = time.time()
+        self._require_lease(lease, now)
+        # The legacy NOT NULL content column stays empty for file-backed receipts.
         self._db.execute(
-            "INSERT INTO artifacts VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            """INSERT INTO artifacts(
+                   artifact_id,task_id,content,digest,tool,tool_version,worker_id,epoch,executed_at,
+                   published_by,publication_epoch,published_at,storage_ref,size_bytes
+               ) VALUES (?,?,X'',?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 artifact_id,
                 lease.task_id,
-                content,
-                digest(content),
+                checksum,
                 execution["tool"],
                 checkpoint["tool_version"],
                 execution["worker_id"],
@@ -428,6 +511,8 @@ class ProjectStore(TaskStore):
                 lease.worker_id,
                 lease.epoch,
                 now,
+                ref,
+                len(content),
             ),
         )
         self._db.execute(
@@ -437,28 +522,123 @@ class ProjectStore(TaskStore):
         )
         super()._publish(lease, {**result, "artifact_id": artifact_id}, now)
 
-    def artifact(self, token: str, artifact_id: str) -> tuple[bytes, dict]:
+    def _artifact_data(self, row: sqlite3.Row) -> bytes:
+        if row["storage_ref"] is None:
+            data = row["content"]
+            verify(data, row["size_bytes"], row["digest"])
+        else:
+            if row["content"] != b"":
+                raise CorruptArtifact
+            data = self.files.read(row["storage_ref"], row["size_bytes"], row["digest"])
+        # A valid object from a different project must not pass even when its
+        # digest and length have been copied along with the storage reference.
+        if row["version"] != 1 or not isinstance(row["original"], bytes):
+            raise CorruptArtifact
+        expected = {"input_ref": row["input_ref"], "sha256": digest(row["original"])}
+        if data != json.dumps(expected, sort_keys=True, separators=(",", ":")).encode():
+            raise CorruptArtifact
+        return data
+
+    def artifact(self, token: str, artifact_id: str, *, operation: str = "download") -> tuple[bytes, dict]:
+        if operation not in ("download", "lineage"):
+            raise ValueError("unknown receipt operation")
         with self._read():
             actor = self._actor(token)
-            row = self._db.execute(
-                f"""SELECT p.project_id,p.actor_id,p.task_id,p.input_ref,a.artifact_id,a.digest,a.content,
-                          a.tool,a.tool_version,a.worker_id,a.epoch,a.executed_at,a.published_by,
-                          a.publication_epoch,a.published_at,t.created_at AS submitted_at,t.attempt,
-                          execution.node_id,publisher.node_id AS publication_node_id,{DEMAND}
-                   FROM artifacts a JOIN project_tasks p USING(task_id) JOIN tasks t USING(task_id)
-                   LEFT JOIN task_resources r USING(task_id)
-                   LEFT JOIN node_assignments execution ON execution.task_id=a.task_id AND execution.epoch=a.epoch
-                   LEFT JOIN node_assignments publisher ON publisher.task_id=a.task_id AND publisher.epoch=a.publication_epoch
-                   WHERE a.artifact_id=? AND t.state='done'""",
-                (artifact_id,),
+            grant = self._db.execute(
+                """SELECT m.artifact_grant_id,p.project_id FROM artifacts a JOIN project_tasks p USING(task_id)
+                   JOIN tasks t USING(task_id) JOIN memberships m ON m.project_id=p.project_id
+                   WHERE a.artifact_id=? AND t.state='done' AND m.actor_id=? AND m.artifact_grant_id IS NOT NULL""",
+                (artifact_id, actor),
             ).fetchone()
-            if not row:
-                raise AccessDenied
-            self._member(actor, row["project_id"])
-            lineage = dict(row)
-            lineage["resources"] = {"cpu_cores": lineage.pop("cpu_cores"), "gpu_count": lineage.pop("gpu_count")}
-            data = lineage.pop("content")
-            if digest(data) != row["digest"]:
-                raise CorruptArtifact
-            lineage["input_sha256"] = json.loads(data)["sha256"]
-            return data, lineage
+            row = (
+                self._db.execute(RECEIPT_SOURCE + " WHERE a.artifact_id=?", (artifact_id,)).fetchone()
+                if grant
+                else None
+            )
+
+        # Disk I/O must not block a concurrent revocation. An old grant also stays
+        # invalid after a revoke/regrant cycle, even if the actor's role is unchanged.
+        error = None
+        if row:
+            try:
+                data = self._artifact_data(row)
+            except (CorruptArtifact, StorageUnavailable) as exc:
+                error = exc
+
+        visible = None
+        with self._write() as now:
+            if row:
+                visible = self._db.execute(
+                    LINEAGE,
+                    (
+                        artifact_id,
+                        actor,
+                        grant["artifact_grant_id"],
+                        grant["project_id"],
+                        row["digest"],
+                        row["version"],
+                        row["size_bytes"],
+                    ),
+                ).fetchone()
+            if not visible:
+                outcome = "denied"
+            elif error:
+                outcome = "integrity_failed" if isinstance(error, CorruptArtifact) else "unavailable"
+            else:
+                outcome = "allowed"
+            # Record only known IDs. Neither a guessed path nor a token belongs in the audit log.
+            self._db.execute(
+                """INSERT INTO artifact_audit VALUES
+                   (?,(SELECT artifact_id FROM artifacts WHERE artifact_id=?),?,?,?)""",
+                (actor, artifact_id, operation, outcome, now),
+            )
+        if not visible:
+            raise AccessDenied
+        if error:
+            raise error
+        lineage = dict(visible)
+        lineage["resources"] = {"cpu_cores": lineage.pop("cpu_cores"), "gpu_count": lineage.pop("gpu_count")}
+        lineage["input_sha256"] = digest(row["original"])
+        lineage["classification"] = "project"
+        return data, lineage
+
+    def migrate_artifacts(self, limit: int = 100) -> int:
+        """Move one batch of legacy inline receipts without changing IDs, hashes or provenance."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("batch size must be between 1 and 1000")
+        with self._write():
+            rows = self._db.execute(
+                RECEIPT_SOURCE + " WHERE a.storage_ref IS NULL ORDER BY a.artifact_id LIMIT ?", (limit,)
+            ).fetchall()
+            for row in rows:
+                ref = self._install_receipt(self._artifact_data(row), row["digest"])
+                self._db.execute(
+                    "UPDATE artifacts SET storage_ref=?,content=X'' WHERE artifact_id=?", (ref, row["artifact_id"])
+                )
+            return len(rows)
+
+    def check_artifacts(self, *, remove_orphans: bool = False) -> dict:
+        """Serialize maintenance with publishers. Never collect when an original fails verification."""
+        if type(remove_orphans) is not bool:
+            raise ValueError("an explicit cleanup decision is required")
+        live = set()
+        checked = legacy = damaged = 0
+        with self._write():
+            for row in self._db.execute(RECEIPT_SOURCE):
+                checked += 1
+                if row["storage_ref"] is None:
+                    legacy += 1
+                else:
+                    live.add(row["storage_ref"])
+                try:
+                    self._artifact_data(row)
+                except CorruptArtifact:
+                    damaged += 1
+            orphans = None if damaged else self.files.orphans(live, remove=remove_orphans)
+        return {
+            "checked": checked,
+            "legacy": legacy,
+            "damaged": damaged,
+            "orphans": orphans,
+            "removed": orphans if remove_orphans and orphans else 0,
+        }

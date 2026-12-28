@@ -7,7 +7,7 @@
            ← 项目 SSE 事件流             ← 状态和归档
 ```
 
-想验证节点授权、心跳、模拟 GPU 占用与失联改派，可以在独立账本上运行[双节点调度演示](NODE-SCHEDULING.zh-CN.md)。本页的命令适用于尚未登记任何节点的账本。
+想验证节点授权、心跳、模拟 GPU 占用与失联改派，可以在独立账本上运行[双节点调度演示](NODE-SCHEDULING.zh-CN.md)。本页的命令适用于尚未登记任何节点的账本。新回执保存在账本旁的受控目录。权限、迁移和恢复见[归档回执指南](ARTIFACTS.zh-CN.md)。
 
 ## 首次启动
 
@@ -80,7 +80,7 @@ A、B 各自持有 `art_demo_001@1` 和 `art_demo_002@1`，同名输入内容不
 ## 断线、撤权与恢复
 
 - 先读项目快照，再用其中的 `last_event_id` 作为 SSE 请求头 `Last-Event-ID`。收到事件后保存最后处理成功的 `id`。重连只补发该事件之后的记录。省略游标或传 `0` 从头读取。切换项目请单独保存游标。收到 409 和 `snapshot_required` 时重新获取快照。
-- Alice 是 A 的成员，Bob 是 B 的成员，Carol 对 A 只读。成员只能取消自己提交的任务。运行 `python -m rnaharness.core revoke A alice` 会切断 Alice 对 A 的访问。每次读取与事件轮询都会复核授权，空闲流约每 200 毫秒检查一次。已交给项目的任务继续执行，结果仍归 A。Carol 可以查看。运行 `python -m rnaharness.core grant A alice member` 恢复授权后需重新订阅。授权变更、旧连接被阻断及归档归属可在本地 `project_audit` 表中核对。
+- Alice 是 A 的成员，Bob 是 B 的成员，Carol 对 A 只读。成员只能取消自己提交的任务。运行 `python -m rnaharness.core revoke A alice` 会切断 Alice 对 A 的访问。每次读取与事件轮询都会复核授权，空闲流约每 200 毫秒检查一次。已交给项目的任务继续执行，结果仍归 A。Carol 可以查看。运行 `python -m rnaharness.core grant A alice member` 恢复项目成员资格后需重新订阅。如果还应允许下载和查看来源，另行运行 `python -m rnaharness.core artifact-access A alice allow`。授权变更、旧连接被阻断及归档归属可在本地 `project_audit` 表中核对。
 - 可以先停掉 Worker 再提交任务，观察 `queued` 和 `waiting_for_worker`。重启服务并复用同一本地数据库即可继续。只有这个无副作用的模拟工具允许在租约失效后重试。已落库的步骤可以由新 Worker 接手发布，执行者与发布者分别留痕。
 
 ## 验证与回退
@@ -91,8 +91,8 @@ python -m pytest -q -s tests/test_project_gateway.py -k concurrent
 npm --prefix gateway test
 ```
 
-并发用例分别以默认模式和受管模式运行。每次在本机启动两个 Worker 和 20 个客户端，提交 200 个不同任务并重发 20 次。测试核对任务、归档、事件及数据库完整性，并打印提交确认延迟的 p95。受管模式还检查每个模拟节点的占用时段互不重叠。该数据仅供本机对比，物理双节点和真实 GPU 仍需另行验收。
+并发用例覆盖本地、受管和可选的 gRPC Worker 模式。每次在本机启动两个 Worker 和 20 个客户端，提交 200 个不同任务并重发 20 次。测试核对任务、归档、事件及数据库完整性，并打印提交确认延迟的 p95。受管模式还检查每个模拟节点的占用时段互不重叠。该数据仅供本机对比，物理双节点和真实 GPU 仍需另行验收。
 
-演示使用独立的 `.rnaharness-demo/tasks.sqlite3`。初始化会在任务账本上增加项目、授权、事件游标、审计和归档表，并启用 WAL。请使用本机磁盘，避免与旧进程共用数据库。备份时先停掉所有写入者，并保留整个目录。当前没有自动清理事件、企业身份接入或远程 Worker 隔离。
+演示使用独立的 `.rnaharness-demo/tasks.sqlite3`。初始化会在任务账本上增加项目、授权、事件游标、审计和归档表，并启用 WAL。请使用本机磁盘，避免与旧进程共用数据库。备份时先停掉所有写入者，并保留整个目录。备份应包括 `.rnaharness-demo/tasks.sqlite3.artifacts/`。当前没有自动清理事件或企业身份接入。
 
 回退时停止三个进程，清除 `RNAHARNESS_CORE_URL` 后重启 Gateway 即恢复原聊天入口。项目模式关闭聊天、会话目录和内核调用。回退不会删除演示账本。

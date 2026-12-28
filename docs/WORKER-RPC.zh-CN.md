@@ -35,13 +35,13 @@ python -m rnaharness.worker_rpc enroll --db .rnaharness-demo/rpc.db --cert .rnah
 
 | 进程 | 应提供的文件 |
 |---|---|
-| 项目 API 和管理命令 | 演示账本及其 SQLite 辅助文件 |
-| gRPC 服务 | 同一份账本和 `tls/server/` |
+| 项目 API 和管理命令 | 演示账本、SQLite 辅助文件和 `rpc.db.artifacts/` |
+| gRPC 服务 | 同一份账本、归档目录和 `tls/server/` |
 | primary Worker | 仅 `tls/node-primary/` 里的 `ca.pem`、`cert.pem`、`key.pem` |
 | standby Worker | 仅 `tls/node-standby/` 中的三个文件 |
 | 示例客户端 | `rpc.tokens.json` |
 
-同一账号下的多个终端方便复现流程，文件权限隔离仍由操作系统负责。独立安装 Worker 时，只需安装包的 `[worker]` 依赖，使用该节点自己的目录，无需复制账本、项目令牌或其他身份的私钥。
+同一账号下的多个终端方便复现流程，文件权限隔离仍由操作系统负责。独立安装 Worker 时，只需安装包的 `[worker]` 依赖，使用该节点自己的目录，无需复制账本、归档目录、项目令牌或其他身份的私钥。归档目录在首份回执发布时创建，备份和恢复见[归档回执指南](ARTIFACTS.zh-CN.md)。
 
 ## 2. 启动服务和 Worker
 
@@ -116,7 +116,7 @@ python -m pytest -q tests/test_worker_rpc.py tests/test_project_gateway.py -k rp
 python -m pytest -q -s tests/test_project_gateway.py -k 'rpc and concurrent'
 ```
 
-测试使用临时证书和回环端口，覆盖失联改派、撤销、响应丢失、并发重发和写入回滚。端到端测试为 Worker 安装了拒绝 SQLite 连接的 Python 审计钩子。协议代码随安装包提供，只有修改协议时才需要从仓库根目录重新生成。
+测试使用临时证书和回环端口，覆盖失联改派、撤销、响应丢失、并发重发和写入回滚。端到端测试为 Worker 安装了拒绝 SQLite 连接和归档目录访问的 Python 审计钩子。协议代码随安装包提供，只有修改协议时才需要从仓库根目录重新生成。
 
 ```bash
 python -m pip install grpcio-tools==1.86.1

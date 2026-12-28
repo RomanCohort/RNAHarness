@@ -159,6 +159,8 @@ import runpy, sys
 def audit(event, args):
     if event == "sqlite3.connect":
         raise RuntimeError("worker attempted to open SQLite")
+    if event in ("open", "os.listdir", "os.mkdir") and ".artifacts" in str(args[0]):
+        raise RuntimeError("worker attempted to access core artifact storage")
 sys.addaudithook(audit)
 sys.path.insert(0, sys.argv.pop(1))
 runpy.run_module("rnaharness.worker_rpc", run_name="__main__")
@@ -473,6 +475,12 @@ def test_concurrent_replays_with_two_workers(stack, transport):
     with closing(sqlite3.connect(stack.db)) as db:
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert db.execute("SELECT count(DISTINCT storage_ref),sum(length(content)) FROM artifacts").fetchone() == (
+            200,
+            0,
+        )
+        directory = stack.db.with_name(stack.db.name + ".artifacts")
+        assert len(list(directory.glob("*.blob"))) == 200 and not list(directory.glob("*.tmp"))
         counts = db.execute("SELECT event_type,count(*),count(DISTINCT task_id) FROM events GROUP BY event_type")
         expected = ["task.completed", "task.created", "tool.completed", "tool.started"]
         if managed:
@@ -667,3 +675,90 @@ def test_rpc_failover_keeps_the_original_slot_quarantined(stack, failure):
         assert db.execute("SELECT COUNT(*) FROM artifacts").fetchone() == (1,)
     stack.run("node-control", "old", "confirm-idle")
     assert stack.wait_node("old", "offline")["task_id"] is None
+
+
+def test_artifact_grants_hide_references_and_block_saved_links_without_hiding_tasks(stack):
+    path = stack.submit()
+    stack.run("worker", "--once")
+    task = stack.get(path)
+    artifact = "/v1/artifacts/" + task["artifact_id"]
+    trace = stack.get(artifact + "/lineage", "carol")
+    assert trace["size_bytes"] == len(stack.http.get(artifact, headers=stack.headers()).content)
+    assert trace["version"] == 1 and trace["classification"] == "project"
+    assert not {"content", "storage_ref", "artifact_grant_id"} & trace.keys()
+    with closing(sqlite3.connect(stack.db)) as db:
+        ref, inline = db.execute("SELECT storage_ref,content FROM artifacts").fetchone()
+    assert inline == b""
+    stack.get("/v1/artifacts/" + ref, status=404)
+    stack.run("artifact-access", "A", "carol", "deny")
+    for row in (stack.get(path, "carol"), stack.get(TASKS, "carol")["tasks"][0]):
+        assert row["state"] == "done"
+        assert row["artifact_id"] is row["digest"] is None
+    for resource in (artifact, artifact + "/lineage"):
+        assert stack.get(resource, "carol", 404) == stack.get(resource, "bob", 404) == {"error": "not_found"}
+    assert stack.get(artifact)["input_ref"] == REF
+    stack.run("artifact-access", "A", "carol", "allow")
+    assert stack.get(artifact + "/lineage", "carol") == trace
+    stack.run("revoke", "A", "carol")
+    stack.run("grant", "A", "carol", "reader")
+    assert stack.get(path, "carol")["artifact_id"] is None
+    assert stack.get(artifact, "carol", 404) == {"error": "not_found"}
+    with closing(sqlite3.connect(stack.db)) as db:
+        assert db.execute(
+            "SELECT operation,outcome FROM artifact_audit WHERE actor_id='carol' ORDER BY rowid"
+        ).fetchall() == [
+            ("lineage", "allowed"),
+            ("download", "denied"),
+            ("lineage", "denied"),
+            ("lineage", "allowed"),
+            ("download", "denied"),
+        ]
+
+
+def test_missing_object_and_cleanup_are_visible_only_to_authorized_callers(stack):
+    task = stack.submit()
+    stack.run("worker", "--once")
+    artifact = "/v1/artifacts/" + stack.get(task)["artifact_id"]
+    directory = stack.db.with_name(stack.db.name + ".artifacts")
+    obj = next(directory.glob("*.blob"))
+    abandoned = obj.with_name(obj.name.split("-")[0] + "-" + "f" * 32 + ".tmp")
+    abandoned.touch(mode=0o600)
+
+    def check(*options, expected=0):
+        proc = subprocess.run(
+            [*stack.command, "check-artifacts", *options],
+            cwd=ROOT,
+            timeout=8,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == expected and not proc.stderr
+        return json.loads(proc.stdout)
+
+    assert check()["orphans"] == 1 and abandoned.exists()
+    original = obj.read_bytes()
+    obj.unlink()
+    assert check("--remove-orphans", expected=1)["damaged"] == 1 and abandoned.exists()
+    for resource in (artifact, artifact + "/lineage"):
+        assert stack.get(resource, status=500) == {"error": "artifact_integrity_failed"}
+        assert stack.get(resource, "bob", 404) == {"error": "not_found"}
+    obj.touch(mode=0o600)
+    obj.write_bytes(original)
+    assert check("--remove-orphans")["removed"] == 1 and not abandoned.exists()
+    assert check() == {"checked": 1, "legacy": 0, "damaged": 0, "orphans": 0, "removed": 0}
+    assert stack.get(artifact, "carol")["input_ref"] == REF
+
+
+def test_artifact_release_requires_durable_access_audit(stack):
+    task = stack.submit()
+    stack.run("worker", "--once")
+    artifact = "/v1/artifacts/" + stack.get(task)["artifact_id"]
+    with closing(sqlite3.connect(stack.db)) as db:
+        db.execute("""CREATE TRIGGER abort_audit BEFORE INSERT ON artifact_audit
+                      BEGIN SELECT RAISE(ABORT, 'private database error'); END""")
+        for resource in (artifact, artifact + "/lineage"):
+            assert stack.get(resource, status=503) == {"error": "ledger_unavailable"}
+        assert db.execute("SELECT count(*) FROM artifact_audit").fetchone() == (0,)
+        db.execute("DROP TRIGGER abort_audit")
+    assert stack.get(artifact)["input_ref"] == REF

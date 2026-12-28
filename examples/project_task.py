@@ -47,6 +47,8 @@ def main() -> None:
         else:
             raise SystemExit(f"Still pending ({last_reason or 'running'}). Run again with the same key.")
 
+        if not task["artifact_id"]:
+            raise SystemExit("Task completed. The current project grant does not include receipt access.")
         path = "/v1/artifacts/" + task["artifact_id"]
         receipt = http.get(path).raise_for_status()
         lineage = http.get(path + "/lineage").raise_for_status().json()

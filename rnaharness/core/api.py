@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from typing import Annotated, Literal
 
@@ -14,9 +15,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..compute.scheduler import Resources
 from ..orchestration import IdempotencyConflict
+from .artifacts import CorruptArtifact, StorageUnavailable
 from .store import (
     AccessDenied,
-    CorruptArtifact,
     CursorExpired,
     InvalidToken,
     ProjectStore,
@@ -57,11 +58,13 @@ def create_app(store: ProjectStore) -> FastAPI:
 
     @app.exception_handler(InvalidToken)
     async def unauthenticated(request: Request, exc: InvalidToken):
-        return JSONResponse({"error": "unauthorized"}, 401, headers={"WWW-Authenticate": "Bearer"})
+        return JSONResponse(
+            {"error": "unauthorized"}, 401, headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"}
+        )
 
     @app.exception_handler(AccessDenied)
     async def not_found(request: Request, exc: AccessDenied):
-        return JSONResponse({"error": "not_found"}, 404)
+        return JSONResponse({"error": "not_found"}, 404, headers={"Cache-Control": "no-store"})
 
     @app.exception_handler(UnsupportedResources)
     @app.exception_handler(RequestValidationError)
@@ -76,9 +79,18 @@ def create_app(store: ProjectStore) -> FastAPI:
     async def reset_cursor(request: Request, exc: CursorExpired):
         return JSONResponse({"error": "snapshot_required"}, 409)
 
+    @app.exception_handler(sqlite3.Error)
+    async def ledger_unavailable(request: Request, exc: sqlite3.Error):
+        # A receipt must not leave the core if its authorization audit could not commit.
+        return JSONResponse({"error": "ledger_unavailable"}, 503, headers={"Cache-Control": "no-store"})
+
+    @app.exception_handler(StorageUnavailable)
+    async def unavailable(request: Request, exc: StorageUnavailable):
+        return JSONResponse({"error": "artifact_storage_unavailable"}, 503, headers={"Cache-Control": "no-store"})
+
     @app.exception_handler(CorruptArtifact)
     async def invalid_artifact(request: Request, exc: CorruptArtifact):
-        return JSONResponse({"error": "artifact_integrity_failed"}, 500)
+        return JSONResponse({"error": "artifact_integrity_failed"}, 500, headers={"Cache-Control": "no-store"})
 
     @app.post("/v1/projects/{project}/tasks", status_code=202)
     def submit(project: str, body: Submission, token: Token, key: Key):
@@ -87,11 +99,11 @@ def create_app(store: ProjectStore) -> FastAPI:
 
     @app.get("/v1/projects/{project}/tasks")
     def snapshot(project: str, token: Token):
-        return store.snapshot(token, project)
+        return JSONResponse(store.snapshot(token, project), headers={"Cache-Control": "no-store"})
 
     @app.get("/v1/tasks/{task_id}")
     def task(task_id: str, token: Token):
-        return store.task(token, task_id)
+        return JSONResponse(store.task(token, task_id), headers={"Cache-Control": "no-store"})
 
     @app.post("/v1/tasks/{task_id}/cancel")
     def cancel(task_id: str, token: Token):
@@ -105,7 +117,9 @@ def create_app(store: ProjectStore) -> FastAPI:
 
     @app.get("/v1/artifacts/{artifact_id}/lineage")
     def lineage(artifact_id: str, token: Token):
-        return store.artifact(token, artifact_id)[1]
+        return JSONResponse(
+            store.artifact(token, artifact_id, operation="lineage")[1], headers={"Cache-Control": "no-store"}
+        )
 
     @app.get("/v1/projects/{project}/events")
     async def events(request: Request, project: str, token: Token, last_event_id: Annotated[str, Header()] = "0"):

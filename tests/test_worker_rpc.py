@@ -484,3 +484,24 @@ def test_certificate_expiry_is_checked_again_on_an_open_channel(rpc, demo, monke
     rejected(rpc.a.Heartbeat, wire.Pulse(call=call(a), lease=job.lease), CODE.UNAUTHENTICATED)
     rejected(rpc.a.Report, success(a, job), CODE.UNAUTHENTICATED)
     assert demo.admin.task(demo.alice, task)["artifact_id"] is None
+
+
+def test_storage_failure_does_not_ack_a_result_or_free_the_node(rpc, demo, monkeypatch):
+    from rnaharness.core.artifacts import StorageUnavailable
+
+    task = demo.submit()
+    session = rpc.a.Register(registration())
+    job = rpc.a.Claim(call(session))
+    report = success(session, job)
+
+    def fail(*args, **kwargs):
+        raise StorageUnavailable
+
+    with monkeypatch.context() as m:
+        m.setattr(rpc.ledger.files, "put", fail)
+        rejected(rpc.a.Report, report, CODE.UNAVAILABLE)
+        assert demo.admin.nodes.status()[0]["task_id"] == task
+        assert demo.admin.task(demo.alice, task)["artifact_id"] is None
+        assert demo.admin.list_events(task)[0]["event_type"] == "tool.started"
+    assert rpc.a.Report(report).state == rpc.a.Report(report).state == "done"
+    assert demo.admin.check_artifacts() == {"checked": 1, "legacy": 0, "damaged": 0, "orphans": 0, "removed": 0}

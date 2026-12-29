@@ -16,6 +16,7 @@ from ..compute.scheduler import Resources
 from ..orchestration import LeaseLost, TaskRunner, check_cancelled
 from .artifacts import CorruptArtifact, StorageUnavailable
 from .store import ProjectStore
+from .transfers import TransferConflict
 
 
 def worker(
@@ -90,6 +91,23 @@ def main() -> None:
     migrate.add_argument("--limit", type=int, default=100)
     check = commands.add_parser("check-artifacts", help="verify published receipts and count unreferenced objects")
     check.add_argument("--remove-orphans", action="store_true", help="remove only this ledger's unreferenced files")
+    account = commands.add_parser("new-actor", help="create a separate demo account without project access")
+    account.add_argument("actor")
+    account.add_argument("--token-file", type=Path, required=True)
+    disable = commands.add_parser("disable-actor", help="permanently disable a demo identity across all projects")
+    disable.add_argument("actor")
+    prepare = commands.add_parser("prepare-transfer", help="freeze a scoped, temporary delegation for two reviewers")
+    prepare.add_argument("project")
+    prepare.add_argument("--owner", required=True)
+    prepare.add_argument("--requester", required=True)
+    prepare.add_argument("--delegate", required=True)
+    prepare.add_argument("--reviewer", action="append", required=True)
+    prepare.add_argument("--basis-ref", required=True, help="operator-verified institutional case reference")
+    prepare.add_argument("--ttl-seconds", required=True, type=int)
+    prepare.add_argument("--task", action="append", required=True, help="include only this project task, repeatable")
+    prepare.add_argument("--notes-file", type=Path, help="reviewed project summaries in JSON")
+    for move in ("revoke-transfer", "transfer-history"):
+        commands.add_parser(move).add_argument("transfer_id")
     api = commands.add_parser("serve")
     api.add_argument("--port", type=int, default=8765)
     register = commands.add_parser("register-node", help="enable managed admission on this local ledger")
@@ -146,7 +164,35 @@ def main() -> None:
                 parser.error(str(exc))
         else:
             try:
-                if args.command == "artifact-access":
+                if args.command == "new-actor":
+                    store.transfers.add_actor(args.actor, args.token_file)
+                elif args.command == "disable-actor":
+                    store.transfers.disable(args.actor)
+                elif args.command == "prepare-transfer":
+                    notes = {}
+                    if args.notes_file:
+                        with args.notes_file.open("rb") as source:
+                            raw = source.read(8193)
+                        if len(raw) > 8192:
+                            parser.error("notes file exceeds 8 KiB")
+                        notes = json.loads(raw.decode("utf-8"))
+                    transfer_id = store.transfers.prepare(
+                        args.project,
+                        owner=args.owner,
+                        requester=args.requester,
+                        delegate=args.delegate,
+                        reviewers=args.reviewer,
+                        basis_ref=args.basis_ref,
+                        ttl_seconds=args.ttl_seconds,
+                        tasks=args.task,
+                        notes=notes,
+                    )
+                    print(json.dumps({"authorization_id": transfer_id}))
+                elif args.command == "revoke-transfer":
+                    store.transfers.revoke_authorization(args.transfer_id)
+                elif args.command == "transfer-history":
+                    print(json.dumps(store.transfers.history(args.transfer_id)))
+                elif args.command == "artifact-access":
                     store.set_artifact_access(args.project, args.actor, allow=args.access == "allow")
                 elif args.command == "migrate-artifacts":
                     print(json.dumps({"migrated": store.migrate_artifacts(args.limit)}))
@@ -177,6 +223,8 @@ def main() -> None:
                     store.set_role(args.project, args.actor, getattr(args, "role", None))
             except (CorruptArtifact, StorageUnavailable):
                 parser.error("artifact storage or integrity check failed")
+            except TransferConflict:
+                parser.error("transfer manifest integrity check failed")
             except (OSError, ValueError) as exc:
                 parser.error(str(exc))
 

@@ -44,6 +44,10 @@ The [artifact storage walkthrough](docs/ARTIFACTS.zh-CN.md) covers separate
 receipt grants, verification, cleanup and migration. Back up the SQLite
 ledger and its adjacent `<database>.artifacts/` directory together.
 
+The [project handover walkthrough](docs/HANDOVER.zh-CN.md) uses a disposable
+ledger to disable a demo owner, approve a time-limited inventory with two
+reviewers, verify a selected receipt and revoke the delegation.
+
 For a fresh Windows checkout with local demo data, a standalone ViennaRNA
 benchmark, and the WeChat and QQ channel adapters, start with
 [从仓库构建 RNAHarness](docs/BUILD.zh-CN.md).

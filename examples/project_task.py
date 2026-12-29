@@ -14,6 +14,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--tokens-file", type=Path, default=Path(".rnaharness-demo/tokens.json"))
     parser.add_argument("--key", default="example-1")
+    parser.add_argument("--submit-only", action="store_true", help="print the task ID without waiting for a worker")
     parser.add_argument("--cpu-cores", type=int, default=1)
     parser.add_argument("--gpu-count", type=int, choices=(0, 1), default=0, help="simulated GPU requirement")
     args = parser.parse_args()
@@ -31,6 +32,8 @@ def main() -> None:
         ).raise_for_status()
         task_id = submitted.json()["task_id"]
         print(f"task {task_id}", flush=True)
+        if args.submit_only:
+            return
         last_reason = None
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:

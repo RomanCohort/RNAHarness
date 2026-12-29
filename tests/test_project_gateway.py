@@ -762,3 +762,126 @@ def test_artifact_release_requires_durable_access_audit(stack):
         assert db.execute("SELECT count(*) FROM artifact_audit").fetchone() == (0,)
         db.execute("DROP TRIGGER abort_audit")
     assert stack.get(artifact)["input_ref"] == REF
+
+
+def test_scoped_handover_across_accounts_restarts_and_revocation(stack):
+    def operator(*args):
+        return json.loads(subprocess.check_output([*stack.command, *args], cwd=ROOT, timeout=10))
+
+    def client(actor, *args):
+        token_file = stack.db.parent / f"{actor}.json"
+        command = [
+            sys.executable,
+            "examples/project_handover.py",
+            "--port",
+            str(stack.port),
+            "--token-file",
+            str(token_file),
+        ]
+        result = subprocess.run([*command, *args], cwd=ROOT, capture_output=True, check=True, timeout=10)
+        assert not any(token.encode() in result.stdout + result.stderr for token in stack.tokens.values())
+        return json.loads(result.stdout)
+
+    def post(route, actor, payload, status=200):
+        response = stack.http.post(route, json=payload, headers=stack.headers(actor, **{"X-Actor-ID": "reviewer2"}))
+        assert response.status_code == status, response.text
+        assert "no-store" in response.headers["cache-control"]
+        return response.json()
+
+    for actor in ("coordinator", "reviewer1", "reviewer2", "delegate"):
+        path = stack.db.parent / f"{actor}.json"
+        stack.run("new-actor", actor, "--token-file", str(path))
+        stack.tokens.update(json.loads(path.read_text(encoding="utf-8")))
+    first, other = stack.submit("scoped"), stack.submit("out-of-scope")
+    stack.run("worker", "--once", "--worker-id", "archive-worker")
+    task = stack.get(first)
+    aid = task["artifact_id"]
+    hidden = stack.get(other)["artifact_id"]
+    queued = stack.submit("later")
+    authorization = operator(
+        "prepare-transfer",
+        "A",
+        "--owner",
+        "alice",
+        "--requester",
+        "coordinator",
+        "--reviewer",
+        "reviewer1",
+        "--reviewer",
+        "reviewer2",
+        "--delegate",
+        "delegate",
+        "--basis-ref",
+        "CASE-TEST",
+        "--ttl-seconds",
+        "300",
+        "--task",
+        task["task_id"],
+        "--task",
+        stack.get(queued)["task_id"],
+    )
+    case = authorization["authorization_id"]
+    path = "/v1/transfers/" + case
+    create = "/v1/projects/A/transfers"
+    assert post(create, "coordinator", authorization, 409) == {"error": "transfer_conflict"}
+    with stack.events(stack.get(TASKS)["last_event_id"]) as lines:
+        stack.run("disable-actor", "alice")
+        assert list(lines) == []
+    for route in (first, EVENTS, TASKS, "/v1/artifacts/" + aid):
+        assert stack.get(route, status=401) == {"error": "unauthorized"}
+    for extra in ({"delegate": "bob"}, {"valid_until": 9999999999}, {"scope": ["all"]}, {"actor_id": "reviewer1"}):
+        assert post(create, "coordinator", {**authorization, **extra}, 422) == {"error": "invalid_request"}
+    post(create, "reviewer1", authorization, 404)
+    post("/v1/projects/B/transfers", "coordinator", authorization, 404)
+    status = client("coordinator", "request", "A", case)
+    assert status == post(create, "coordinator", authorization)
+    assert status["state"] == "pending"
+    decision = {"manifest_digest": status["manifest_digest"]}
+    evidence = path + "/artifacts/" + aid
+    for route in (path, evidence, evidence + "/lineage"):
+        stack.get(route, "delegate", 404)
+    post(path + "/approve", "reviewer1", decision, 409)
+    post(path + "/approve", "coordinator", decision, 404)
+    for actor, state in (("reviewer1", "pending"), ("reviewer2", "active")):
+        assert client(actor, "show", case)["manifest"]["owner"] == "alice"
+        post(path + "/approve", actor, {**decision, "reviewer": "reviewer2"}, 422)
+        assert client(actor, "approve", case, status["manifest_digest"])["state"] == state
+        if state == "pending":
+            assert post(path + "/approve", actor, decision)["state"] == state
+            stack.get(path, "delegate", 404)
+            stop(stack.core)
+            stack.serve()
+    frozen = stack.get(path, "delegate")["manifest"]["inventory"]
+    assert frozen["todo"][0]["task_id"] == queued.rsplit("/", 1)[1]
+    assert [r["artifact_id"] for r in frozen["results"]] == [aid]
+    for route in (TASKS, EVENTS, first, "/v1/artifacts/" + aid, path + "/artifacts/" + hidden):
+        stack.get(route, "delegate", 404)
+    stack.submit("forbidden", "delegate", status=404)
+    for actor in ("coordinator", "reviewer1", "bob", "carol"):
+        stack.get(evidence, actor, 404)
+    receipt = {**decision, "artifact_id": aid, "artifact_digest": task["digest"]}
+    post(path + "/receipt", "delegate", receipt, 409)
+    response = stack.http.get(evidence, headers=stack.headers("delegate"))
+    assert hashlib.sha256(response.content).hexdigest() == task["digest"]
+    lineage = stack.get(evidence + "/lineage", "delegate")
+    assert lineage == stack.get("/v1/artifacts/" + aid + "/lineage", "carol")
+    assert lineage["worker_id"] == "archive-worker" and lineage["actor_id"] == "alice"
+    assert client("delegate", "review", case, aid) == {**receipt, "lineage": lineage, "verified": True}
+    signed = client("delegate", "accept", case, status["manifest_digest"], aid, task["digest"])
+    assert signed == post(path + "/receipt", "delegate", receipt)
+    assert stack.get(path, "coordinator")["receipt"] == signed
+    assert client("reviewer2", "revoke", case, status["manifest_digest"])["state"] == "revoked"
+    for route in (path, evidence, evidence + "/lineage"):
+        stack.get(route, "delegate", 404)
+    post(path + "/receipt", "delegate", receipt, 404)
+    assert "manifest" not in stack.get(path, "coordinator")
+    assert stack.get("/v1/artifacts/" + aid, "carol")["input_ref"] == REF
+    history = operator("transfer-history", case)
+    assert history["receipt"] == signed and history["state"] == "revoked"
+    assert [(e["actor_id"], e["action"]) for e in history["events"]][-4:] == [
+        ("delegate", "lineage"),
+        ("delegate", "accepted"),
+        ("coordinator", "manifest_viewed"),
+        ("reviewer2", "revoked"),
+    ]
+    assert all(token not in json.dumps(history) for token in stack.tokens.values())

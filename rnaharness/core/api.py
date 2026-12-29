@@ -15,14 +15,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..compute.scheduler import Resources
 from ..orchestration import IdempotencyConflict
+from .access import AccessDenied, InvalidToken
 from .artifacts import CorruptArtifact, StorageUnavailable
-from .store import (
-    AccessDenied,
-    CursorExpired,
-    InvalidToken,
-    ProjectStore,
-    UnsupportedResources,
-)
+from .store import CursorExpired, ProjectStore, UnsupportedResources
+from .transfers import TransferConflict
 
 
 class ResourceRequest(BaseModel):
@@ -40,6 +36,25 @@ class Submission(BaseModel):
     resources: ResourceRequest = Field(default_factory=ResourceRequest)
     priority: Literal["P2"] = "P2"
     timeout_seconds: int = Field(default=300, ge=300, le=300)
+
+
+ObjectId = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
+Checksum = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class TransferRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    authorization_id: ObjectId
+
+
+class TransferDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    manifest_digest: Checksum
+
+
+class TransferReceipt(TransferDecision):
+    artifact_id: ObjectId
+    artifact_digest: Checksum
 
 
 def bearer(authorization: Annotated[str | None, Header()] = None) -> str:
@@ -78,6 +93,10 @@ def create_app(store: ProjectStore) -> FastAPI:
     @app.exception_handler(CursorExpired)
     async def reset_cursor(request: Request, exc: CursorExpired):
         return JSONResponse({"error": "snapshot_required"}, 409)
+
+    @app.exception_handler(TransferConflict)
+    async def transfer_conflict(request: Request, exc: TransferConflict):
+        return JSONResponse({"error": "transfer_conflict"}, 409, headers={"Cache-Control": "no-store"})
 
     @app.exception_handler(sqlite3.Error)
     async def ledger_unavailable(request: Request, exc: sqlite3.Error):
@@ -120,6 +139,38 @@ def create_app(store: ProjectStore) -> FastAPI:
         return JSONResponse(
             store.artifact(token, artifact_id, operation="lineage")[1], headers={"Cache-Control": "no-store"}
         )
+
+    def private(value: dict) -> JSONResponse:
+        return JSONResponse(value, headers={"Cache-Control": "no-store"})
+
+    @app.post("/v1/projects/{project}/transfers")
+    def request_transfer(project: str, body: TransferRequest, token: Token):
+        return private(store.transfers.request(token, project, body.authorization_id))
+
+    @app.get("/v1/transfers/{case}")
+    def view_transfer(case: str, token: Token):
+        return private(store.transfers.view(token, case))
+
+    @app.post("/v1/transfers/{case}/approve")
+    def approve_transfer(case: str, body: TransferDecision, token: Token):
+        return private(store.transfers.approve(token, case, body.manifest_digest))
+
+    @app.post("/v1/transfers/{case}/revoke")
+    def revoke_transfer(case: str, body: TransferDecision, token: Token):
+        return private(store.transfers.revoke(token, case, body.manifest_digest))
+
+    @app.post("/v1/transfers/{case}/receipt")
+    def accept_transfer(case: str, body: TransferReceipt, token: Token):
+        return private(store.transfers.evidence(token, case, operation="accept", **body.model_dump()))
+
+    @app.get("/v1/transfers/{case}/artifacts/{artifact_id}")
+    def delegated_receipt(case: str, artifact_id: str, token: Token):
+        data = store.transfers.evidence(token, case, artifact_id, operation="download")
+        return Response(data, media_type="application/json", headers={"Cache-Control": "no-store"})
+
+    @app.get("/v1/transfers/{case}/artifacts/{artifact_id}/lineage")
+    def delegated_lineage(case: str, artifact_id: str, token: Token):
+        return private(store.transfers.evidence(token, case, artifact_id, operation="lineage"))
 
     @app.get("/v1/projects/{project}/events")
     async def events(request: Request, project: str, token: Token, last_event_id: Annotated[str, Header()] = "0"):

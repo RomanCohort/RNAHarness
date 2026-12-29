@@ -15,6 +15,7 @@ from typing import Any
 from ..compute.scheduler import Node, Resources, choose
 from ..orchestration import StepSpec, TaskLease, TaskPlan, TaskStore
 from ..orchestration.store import DUE_TASKS
+from .access import AccessDenied, InvalidToken
 from .artifacts import (
     CorruptArtifact,
     LocalArtifactStore,
@@ -23,6 +24,7 @@ from .artifacts import (
     verify,
 )
 from .nodes import DEMAND, NodeRegistry
+from .transfers import Transfers
 
 TOOL = "demo.checksum"
 DEFAULT_RESOURCES = Resources()
@@ -82,8 +84,8 @@ CREATE TABLE IF NOT EXISTS artifact_audit (
 # Keep missing input mappings visible to integrity checks and garbage collection.
 # The server only accepts the one canonical receipt for a versioned demo input.
 RECEIPT_SOURCE = """
-SELECT a.artifact_id,a.content,a.storage_ref,a.digest,a.size_bytes,a.version,
-       p.input_ref,p.project_id,i.content AS original
+SELECT a.artifact_id,a.task_id,a.content,a.storage_ref,a.digest,a.size_bytes,a.version,
+       p.input_ref,p.project_id,p.actor_id,i.content AS original
 FROM artifacts a
 LEFT JOIN project_tasks p ON p.task_id=a.task_id
 LEFT JOIN project_inputs i ON i.project_id=p.project_id AND i.input_ref=p.input_ref
@@ -97,11 +99,10 @@ SELECT p.project_id,p.actor_id,p.task_id,p.input_ref,a.artifact_id,a.digest,a.si
        a.publication_epoch,a.published_at,t.created_at AS submitted_at,t.attempt,
        execution.node_id,publisher.node_id AS publication_node_id,{DEMAND}
 FROM artifacts a JOIN project_tasks p USING(task_id) JOIN tasks t USING(task_id)
-JOIN memberships m ON m.project_id=p.project_id
 LEFT JOIN task_resources r USING(task_id)
 LEFT JOIN node_assignments execution ON execution.task_id=a.task_id AND execution.epoch=a.epoch
 LEFT JOIN node_assignments publisher ON publisher.task_id=a.task_id AND publisher.epoch=a.publication_epoch
-WHERE a.artifact_id=? AND m.actor_id=? AND m.artifact_grant_id=? AND p.project_id=?
+WHERE a.artifact_id=? AND a.task_id=? AND p.project_id=? AND p.input_ref=?
   AND a.digest=? AND a.version=? AND a.size_bytes=? AND t.state='done'
 """
 
@@ -127,15 +128,7 @@ AND (t.state='cancel_requested' OR EXISTS (
 """
 
 
-class AccessDenied(Exception):
-    """No visible record. Never include the requested ID or a token in the error."""
-
-
 class UnsupportedResources(ValueError):
-    pass
-
-
-class InvalidToken(Exception):
     pass
 
 
@@ -179,6 +172,7 @@ class ProjectStore(TaskStore):
         self._db.execute("PRAGMA synchronous=FULL")
         self.nodes = NodeRegistry(self)
         self.files = self._artifact_store()
+        self.transfers = Transfers(self)
 
     def _artifact_store(self) -> LocalArtifactStore:
         # Additive upgrade. Old receipts remain readable until the operator migrates them.
@@ -237,8 +231,11 @@ class ProjectStore(TaskStore):
     def set_role(self, project: str, actor: str, role: str | None) -> None:
         """Only the local operator can change membership. Each grant invalidates prior streams."""
         with self._write() as now:
-            if not self._db.execute("SELECT 1 FROM actors WHERE actor_id=?", (actor,)).fetchone():
-                raise ValueError("unknown actor")
+            if not self._db.execute(
+                "SELECT 1 FROM actors LEFT JOIN disabled_actors USING(actor_id) WHERE actor_id=? AND disabled_at IS NULL",
+                (actor,),
+            ).fetchone():
+                raise ValueError("unknown or disabled actor")
             if not self._db.execute("SELECT 1 FROM project_inputs WHERE project_id=?", (project,)).fetchone():
                 raise ValueError("unknown project")
             self._grant(project, actor, role, now)
@@ -539,22 +536,62 @@ class ProjectStore(TaskStore):
             raise CorruptArtifact
         return data
 
+    def _artifact_source(self, artifact_id: str) -> sqlite3.Row | None:
+        return self._db.execute(RECEIPT_SOURCE + " WHERE a.artifact_id=?", (artifact_id,)).fetchone()
+
+    def _lineage(self, row: sqlite3.Row) -> dict | None:
+        """Caller must authorize in the same transaction, by membership or an exact transfer."""
+        visible = self._db.execute(
+            LINEAGE,
+            (
+                row["artifact_id"],
+                row["task_id"],
+                row["project_id"],
+                row["input_ref"],
+                row["digest"],
+                row["version"],
+                row["size_bytes"],
+            ),
+        ).fetchone()
+        if not visible:
+            return None
+        lineage = dict(visible)
+        lineage["resources"] = {"cpu_cores": lineage.pop("cpu_cores"), "gpu_count": lineage.pop("gpu_count")}
+        lineage["input_sha256"] = digest(row["original"]) if isinstance(row["original"], bytes) else None
+        lineage["classification"] = "project"
+        return lineage
+
+    def _artifact_grant(self, actor: str, artifact_id: str) -> sqlite3.Row | None:
+        return self._db.execute(
+            """SELECT m.artifact_grant_id,p.project_id FROM artifacts a JOIN project_tasks p USING(task_id)
+               JOIN tasks t USING(task_id) JOIN memberships m ON m.project_id=p.project_id
+               WHERE a.artifact_id=? AND t.state='done' AND m.actor_id=? AND m.artifact_grant_id IS NOT NULL""",
+            (artifact_id, actor),
+        ).fetchone()
+
+    def _audit_artifact(
+        self, actor: str, artifact_id: str, operation: str, now: float, *, allowed: bool, error: Exception | None = None
+    ) -> None:
+        if not allowed:
+            outcome = "denied"
+        elif error:
+            outcome = "integrity_failed" if isinstance(error, CorruptArtifact) else "unavailable"
+        else:
+            outcome = "allowed"
+        # Record only known IDs. Neither a guessed path nor a token belongs in the audit log.
+        self._db.execute(
+            """INSERT INTO artifact_audit VALUES
+               (?,(SELECT artifact_id FROM artifacts WHERE artifact_id=?),?,?,?)""",
+            (actor, artifact_id, operation, outcome, now),
+        )
+
     def artifact(self, token: str, artifact_id: str, *, operation: str = "download") -> tuple[bytes, dict]:
         if operation not in ("download", "lineage"):
             raise ValueError("unknown receipt operation")
         with self._read():
             actor = self._actor(token)
-            grant = self._db.execute(
-                """SELECT m.artifact_grant_id,p.project_id FROM artifacts a JOIN project_tasks p USING(task_id)
-                   JOIN tasks t USING(task_id) JOIN memberships m ON m.project_id=p.project_id
-                   WHERE a.artifact_id=? AND t.state='done' AND m.actor_id=? AND m.artifact_grant_id IS NOT NULL""",
-                (artifact_id, actor),
-            ).fetchone()
-            row = (
-                self._db.execute(RECEIPT_SOURCE + " WHERE a.artifact_id=?", (artifact_id,)).fetchone()
-                if grant
-                else None
-            )
+            grant = self._artifact_grant(actor, artifact_id)
+            row = self._artifact_source(artifact_id) if grant else None
 
         # Disk I/O must not block a concurrent revocation. An old grant also stays
         # invalid after a revoke/regrant cycle, even if the actor's role is unchanged.
@@ -567,40 +604,14 @@ class ProjectStore(TaskStore):
 
         visible = None
         with self._write() as now:
-            if row:
-                visible = self._db.execute(
-                    LINEAGE,
-                    (
-                        artifact_id,
-                        actor,
-                        grant["artifact_grant_id"],
-                        grant["project_id"],
-                        row["digest"],
-                        row["version"],
-                        row["size_bytes"],
-                    ),
-                ).fetchone()
-            if not visible:
-                outcome = "denied"
-            elif error:
-                outcome = "integrity_failed" if isinstance(error, CorruptArtifact) else "unavailable"
-            else:
-                outcome = "allowed"
-            # Record only known IDs. Neither a guessed path nor a token belongs in the audit log.
-            self._db.execute(
-                """INSERT INTO artifact_audit VALUES
-                   (?,(SELECT artifact_id FROM artifacts WHERE artifact_id=?),?,?,?)""",
-                (actor, artifact_id, operation, outcome, now),
-            )
+            if row and self._artifact_grant(actor, artifact_id) == grant:
+                visible = self._lineage(row)
+            self._audit_artifact(actor, artifact_id, operation, now, allowed=bool(visible), error=error)
         if not visible:
             raise AccessDenied
         if error:
             raise error
-        lineage = dict(visible)
-        lineage["resources"] = {"cpu_cores": lineage.pop("cpu_cores"), "gpu_count": lineage.pop("gpu_count")}
-        lineage["input_sha256"] = digest(row["original"])
-        lineage["classification"] = "project"
-        return data, lineage
+        return data, visible
 
     def migrate_artifacts(self, limit: int = 100) -> int:
         """Move one batch of legacy inline receipts without changing IDs, hashes or provenance."""

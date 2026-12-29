@@ -98,3 +98,30 @@ test('reports an unavailable core without following a fallback route', async t =
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), { error: 'core_unavailable' });
 });
+
+test('limits handover traffic to review, scoped evidence and separate decisions', async t => {
+  const seen: string[] = [];
+  const core = await listen(t, createServer((req, res) => {
+    seen.push(req.method + ' ' + req.url);
+    res.end();
+  }));
+  const base = await listen(t, createProjectServer(core));
+  const project = '/v1/projects/A/transfers';
+  const transfer = '/v1/transfers/' + 'a'.repeat(32);
+  const evidence = transfer + '/artifacts/' + 'b'.repeat(32);
+  const allowed = [
+    'POST ' + project, 'GET ' + transfer, 'GET ' + evidence, 'GET ' + evidence + '/lineage',
+    ...['approve', 'receipt', 'revoke'].map(action => 'POST ' + transfer + '/' + action),
+  ];
+  for (const route of allowed) {
+    const [method, path] = route.split(' ');
+    assert.equal((await fetch(base + path, { method })).status, 200);
+  }
+  for (const path of [project + '/prepare', transfer + '/extend', transfer + '/history',
+    '/v1/actors/alice/disable', evidence, transfer + '/approve?reviewer=bob']) {
+    assert.equal((await fetch(base + path, { method: 'POST' })).status, 404);
+  }
+  assert.equal((await fetch(base + project)).status, 404);
+  assert.equal((await fetch(base + transfer + '/approve')).status, 404);
+  assert.deepEqual(seen, allowed);
+});

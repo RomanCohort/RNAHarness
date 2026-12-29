@@ -3,7 +3,10 @@ import { Agent, createServer, request, type IncomingMessage, type ServerResponse
 
 const routes = [
   /^GET \/v1\/projects\/[A-Za-z0-9_-]{1,64}\/(tasks|events)$/,
-  /^POST \/v1\/projects\/[A-Za-z0-9_-]{1,64}\/tasks$/,
+  /^POST \/v1\/projects\/[A-Za-z0-9_-]{1,64}\/(tasks|transfers)$/,
+  /^GET \/v1\/transfers\/[a-f0-9]{32}$/,
+  /^POST \/v1\/transfers\/[a-f0-9]{32}\/(approve|revoke|receipt)$/,
+  /^GET \/v1\/transfers\/[a-f0-9]{32}\/artifacts\/[a-f0-9]{32}(\/lineage)?$/,
   /^GET \/v1\/tasks\/[a-f0-9]{32}$/,
   /^POST \/v1\/tasks\/[a-f0-9]{32}\/cancel$/,
   /^GET \/v1\/artifacts\/[a-f0-9]{32}(\/lineage)?$/,

@@ -125,3 +125,32 @@ test('limits handover traffic to review, scoped evidence and separate decisions'
   assert.equal((await fetch(base + transfer + '/approve')).status, 404);
   assert.deepEqual(seen, allowed);
 });
+
+test('restricts project knowledge to typed routes without query strings or operator actions', async t => {
+  const seen: string[] = [];
+  const core = await listen(t, createServer((req, res) => {
+    seen.push(req.method + ' ' + req.url);
+    res.end();
+  }));
+  const base = await listen(t, createProjectServer(core));
+  const path = '/v1/projects/A/knowledge/';
+  const id = 'c'.repeat(32);
+  const doc = path + 'documents/' + id;
+  const allowed = [
+    'POST ' + path + 'search', 'POST ' + path + 'summaries', 'POST ' + doc + '/export',
+    ...['documents', 'summaries', 'sessions', 'citations'].map(kind => 'GET ' + path + kind + '/' + id),
+  ];
+  for (const route of allowed) {
+    const [method, resource] = route.split(' ');
+    const reply = await fetch(base + resource, { method });
+    assert.equal(reply.status, 200);
+    assert.match(reply.headers.get('cache-control') ?? '', /no-store/);
+  }
+  for (const operation of ['index', 'publish', 'grants', 'exports', 'search?query=private', 'documents/' + id + '/access']) {
+    assert.equal((await fetch(base + path + operation, { method: 'POST' })).status, 404);
+  }
+  assert.equal((await fetch(base + doc + '/export')).status, 404);
+  assert.equal((await fetch(base + path + 'search')).status, 404);
+  assert.equal((await fetch(base + doc + '?actor_id=alice')).status, 404);
+  assert.deepEqual(seen, allowed);
+});

@@ -17,6 +17,7 @@ from ..compute.scheduler import Resources
 from ..orchestration import IdempotencyConflict
 from .access import AccessDenied, InvalidToken
 from .artifacts import CorruptArtifact, StorageUnavailable
+from .knowledge import InvalidKnowledgeRequest
 from .store import CursorExpired, ProjectStore, UnsupportedResources
 from .transfers import TransferConflict
 
@@ -57,6 +58,22 @@ class TransferReceipt(TransferDecision):
     artifact_digest: Checksum
 
 
+class DocumentSearch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    query: str = Field(min_length=2, max_length=80)
+    limit: int = Field(default=10, ge=1, le=20)
+
+
+class DocumentSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    document_ids: list[ObjectId] = Field(min_length=1, max_length=8)
+    session_id: ObjectId | None = None
+
+
+class DocumentExport(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
 def bearer(authorization: Annotated[str | None, Header()] = None) -> str:
     scheme, _, token = (authorization or "").partition(" ")
     if scheme.lower() != "bearer" or not token:
@@ -81,10 +98,13 @@ def create_app(store: ProjectStore) -> FastAPI:
     async def not_found(request: Request, exc: AccessDenied):
         return JSONResponse({"error": "not_found"}, 404, headers={"Cache-Control": "no-store"})
 
+    @app.exception_handler(InvalidKnowledgeRequest)
     @app.exception_handler(UnsupportedResources)
     @app.exception_handler(RequestValidationError)
-    async def invalid_request(request: Request, exc: RequestValidationError | UnsupportedResources):
-        return JSONResponse({"error": "invalid_request"}, 422)
+    async def invalid_request(
+        request: Request, exc: RequestValidationError | UnsupportedResources | InvalidKnowledgeRequest
+    ):
+        return JSONResponse({"error": "invalid_request"}, 422, headers={"Cache-Control": "no-store"})
 
     @app.exception_handler(IdempotencyConflict)
     async def conflict(request: Request, exc: IdempotencyConflict):
@@ -142,6 +162,26 @@ def create_app(store: ProjectStore) -> FastAPI:
 
     def private(value: dict) -> JSONResponse:
         return JSONResponse(value, headers={"Cache-Control": "no-store"})
+
+    @app.post("/v1/projects/{project}/knowledge/search")
+    def search(project: str, body: DocumentSearch, token: Token):
+        return private(store.knowledge.search(token, project, body.query, body.limit))
+
+    @app.get("/v1/projects/{project}/knowledge/documents/{document_id}")
+    def document(project: str, document_id: ObjectId, token: Token):
+        return private(store.knowledge.document(token, project, document_id))
+
+    @app.post("/v1/projects/{project}/knowledge/documents/{document_id}/export")
+    def export(project: str, document_id: ObjectId, body: DocumentExport, token: Token):
+        return private(store.knowledge.document(token, project, document_id, export=True))
+
+    @app.post("/v1/projects/{project}/knowledge/summaries")
+    def summarize(project: str, body: DocumentSummary, token: Token):
+        return private(store.knowledge.summarize(token, project, body.document_ids, body.session_id))
+
+    @app.get("/v1/projects/{project}/knowledge/{kind}/{key}")
+    def history(project: str, kind: Literal["summaries", "sessions", "citations"], key: ObjectId, token: Token):
+        return private(store.knowledge.history(token, project, kind, key))
 
     @app.post("/v1/projects/{project}/transfers")
     def request_transfer(project: str, body: TransferRequest, token: Token):

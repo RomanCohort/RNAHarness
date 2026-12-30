@@ -14,7 +14,7 @@ from threading import Event
 
 from ..compute.scheduler import Resources
 from ..orchestration import LeaseLost, TaskRunner, check_cancelled
-from .artifacts import CorruptArtifact, StorageUnavailable
+from .artifacts import MAX_RECEIPT_BYTES, CorruptArtifact, StorageUnavailable
 from .store import ProjectStore
 from .transfers import TransferConflict
 
@@ -108,6 +108,27 @@ def main() -> None:
     prepare.add_argument("--notes-file", type=Path, help="reviewed project summaries in JSON")
     for move in ("revoke-transfer", "transfer-history"):
         commands.add_parser(move).add_argument("transfer_id")
+    publish = commands.add_parser("publish-document", help="queue a small approved project text for indexing")
+    publish.add_argument("project")
+    publish.add_argument("--title", required=True)
+    publish.add_argument("--file", type=Path, required=True)
+    publish.add_argument("--replaces", help="retire this version and issue a new document ID without grants")
+    retire = commands.add_parser("retire-document", help="withdraw a version immediately and queue index cleanup")
+    retire.add_argument("project")
+    retire.add_argument("document_id")
+    document = commands.add_parser("document-access", help="set an explicit per-version document permission")
+    document.add_argument("project")
+    document.add_argument("document_id")
+    document.add_argument("actor")
+    document.add_argument("permission", choices=("read", "read-export", "deny"))
+    index = commands.add_parser("index-knowledge", help="process pending document index changes")
+    index.add_argument("--limit", type=int, default=100)
+    index.add_argument("--rebuild", action="store_true")
+    inspect = commands.add_parser("check-knowledge", help="verify current and retired document originals")
+    inspect.add_argument("--remove-orphans", action="store_true")
+    commands.add_parser("knowledge-exports", help="review copies released through the export API").add_argument(
+        "project"
+    )
     api = commands.add_parser("serve")
     api.add_argument("--port", type=int, default=8765)
     register = commands.add_parser("register-node", help="enable managed admission on this local ledger")
@@ -164,7 +185,25 @@ def main() -> None:
                 parser.error(str(exc))
         else:
             try:
-                if args.command == "new-actor":
+                if args.command == "publish-document":
+                    with args.file.open("rb") as source:
+                        data = source.read(MAX_RECEIPT_BYTES + 1)
+                    print(json.dumps(store.knowledge.publish(args.project, args.title, data, replaces=args.replaces)))
+                elif args.command == "retire-document":
+                    store.knowledge.retire(args.project, args.document_id)
+                elif args.command == "document-access":
+                    store.knowledge.set_access(args.project, args.document_id, args.actor, args.permission)
+                elif args.command == "knowledge-exports":
+                    print(json.dumps(store.knowledge.exports(args.project)))
+                elif args.command in ("index-knowledge", "check-knowledge"):
+                    if args.command == "index-knowledge":
+                        result = store.knowledge.reindex(rebuild=args.rebuild, limit=args.limit)
+                    else:
+                        result = store.knowledge.check(remove_orphans=args.remove_orphans)
+                    print(json.dumps(result))
+                    if result["damaged"]:
+                        raise SystemExit(1)
+                elif args.command == "new-actor":
                     store.transfers.add_actor(args.actor, args.token_file)
                 elif args.command == "disable-actor":
                     store.transfers.disable(args.actor)

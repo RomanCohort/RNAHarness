@@ -4,6 +4,9 @@ import { Agent, createServer, request, type IncomingMessage, type ServerResponse
 const routes = [
   /^GET \/v1\/projects\/[A-Za-z0-9_-]{1,64}\/(tasks|events)$/,
   /^POST \/v1\/projects\/[A-Za-z0-9_-]{1,64}\/(tasks|transfers)$/,
+  /^POST \/v1\/projects\/[A-Za-z0-9_-]{1,64}\/knowledge\/(search|summaries)$/,
+  /^GET \/v1\/projects\/[A-Za-z0-9_-]{1,64}\/knowledge\/(documents|summaries|citations|sessions)\/[a-f0-9]{32}$/,
+  /^POST \/v1\/projects\/[A-Za-z0-9_-]{1,64}\/knowledge\/documents\/[a-f0-9]{32}\/export$/,
   /^GET \/v1\/transfers\/[a-f0-9]{32}$/,
   /^POST \/v1\/transfers\/[a-f0-9]{32}\/(approve|revoke|receipt)$/,
   /^GET \/v1\/transfers\/[a-f0-9]{32}\/artifacts\/[a-f0-9]{32}(\/lineage)?$/,

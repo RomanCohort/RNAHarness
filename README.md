@@ -48,6 +48,10 @@ The [project handover walkthrough](docs/HANDOVER.zh-CN.md) uses a disposable
 ledger to disable a demo owner, approve a time-limited inventory with two
 reviewers, verify a selected receipt and revoke the delegation.
 
+The [knowledge access walkthrough](docs/KNOWLEDGE.zh-CN.md) searches small
+project documents, verifies citations and tracks explicit exports. It revokes
+one source while the old index and candidate cache are still in use.
+
 For a fresh Windows checkout with local demo data, a standalone ViennaRNA
 benchmark, and the WeChat and QQ channel adapters, start with
 [从仓库构建 RNAHarness](docs/BUILD.zh-CN.md).

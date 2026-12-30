@@ -51,7 +51,7 @@ python examples/project_task.py --key example-2
 
 ## HTTP 约定
 
-项目模式提供以下任务和归档接口、[限时代理交接接口](HANDOVER.zh-CN.md)和 `GET /health`。健康检查只表示 Gateway 已启动。业务请求都需在 `Authorization` 请求头中携带 `Bearer <令牌>`，请勿把令牌放进 URL。Gateway 拒绝查询参数及超过 16 KiB 的请求体。核心服务离线时新请求返回 503。
+项目模式提供以下任务和归档接口、[限时代理交接接口](HANDOVER.zh-CN.md)、[项目知识检索与撤权接口](KNOWLEDGE.zh-CN.md)和 `GET /health`。健康检查只表示 Gateway 已启动。业务请求都需在 `Authorization` 请求头中携带 `Bearer <令牌>`，请勿把令牌放进 URL。Gateway 拒绝查询参数及超过 16 KiB 的请求体。核心服务离线时新请求返回 503。
 
 | 方法和路径 | 行为 |
 |---|---|

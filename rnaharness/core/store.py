@@ -23,6 +23,7 @@ from .artifacts import (
     digest,
     verify,
 )
+from .knowledge import Knowledge
 from .nodes import DEMAND, NodeRegistry
 from .transfers import Transfers
 
@@ -173,6 +174,7 @@ class ProjectStore(TaskStore):
         self.nodes = NodeRegistry(self)
         self.files = self._artifact_store()
         self.transfers = Transfers(self)
+        self.knowledge = Knowledge(self)
 
     def _artifact_store(self) -> LocalArtifactStore:
         # Additive upgrade. Old receipts remain readable until the operator migrates them.

@@ -885,3 +885,192 @@ def test_scoped_handover_across_accounts_restarts_and_revocation(stack):
         ("reviewer2", "revoked"),
     ]
     assert all(token not in json.dumps(history) for token in stack.tokens.values())
+
+
+def test_knowledge_revocation_before_reindex_through_gateway(stack):
+    root = "/v1/projects/A/knowledge/"
+    foreign = "/v1/projects/B/knowledge/"
+
+    def admin(*args):
+        return json.loads(subprocess.check_output([*stack.command, *args], cwd=ROOT, timeout=10))
+
+    def publish(project, body):
+        path = stack.db.parent / "do-not-disclose.txt"
+        path.write_text(body, encoding="utf-8")
+        return admin("publish-document", project, "--title", "Weekly note", "--file", str(path))["document_id"]
+
+    def post(route, actor, payload, status=200):
+        response = stack.http.post(route, headers=stack.headers(actor, **{"X-Actor-ID": "alice"}), json=payload)
+        assert response.status_code == status, response.text
+        assert "no-store" in response.headers["cache-control"]
+        assert "do-not-disclose.txt" not in response.text
+        if status == 404:
+            assert response.json() == {"error": "not_found"}
+        if status == 422:
+            assert response.json() == {"error": "invalid_request"}
+        return response.json()
+
+    first = publish("A", "合成报告 North-only")
+    second = publish("A", "合成报告 South-only")
+    other = publish("B", "合成报告 East-only")
+    for project, doc, actor, permission in (
+        ("A", first, "alice", "read-export"),
+        ("A", second, "alice", "read"),
+        ("A", second, "carol", "read"),
+        ("B", other, "bob", "read"),
+    ):
+        stack.run("document-access", project, doc, actor, permission)
+    query = {"query": "合成报告"}
+    original = root + "documents/" + first
+    search = root + "search"
+    assert stack.http.post(search, json=query).status_code == 401
+    assert post(search, "alice", query) == {"results": []}
+    assert admin("index-knowledge") == {"processed": 3, "pending": 0, "damaged": 0}
+    for invalid in [
+        {"actor_id": "alice"},
+        {"project_id": "A"},
+        {"limit": True},
+        {"limit": 21},
+        {"query": " "},
+        {"grant_id": first},
+    ]:
+        post(search, "carol", {**query, **invalid}, 422)
+    post(search, "bob", query, 404)
+    stack.get(original, "carol", 404)
+    stack.get(original, "bob", 404)
+    stack.get(root + "documents/" + other, "alice", 404)
+    post(original + "/export", "alice", {"path": "local.txt"}, 422)
+    post(root + "documents/" + second + "/export", "carol", {}, 404)
+    post(root + "summaries", "alice", {"document_ids": [first, other]}, 404)
+    post(root + "summaries", "alice", {"document_ids": [first, first]}, 422)
+    post(root + "summaries", "alice", {"document_ids": [first], "summary": "invented"}, 422)
+    hits = post(search, "alice", query)
+    assert hits == post(search, "alice", query)
+    assert {r["document_id"] for r in hits["results"]} == {first, second}
+    assert "East-only" not in json.dumps(hits)
+    assert [r["document_id"] for r in post(search, "carol", query)["results"]] == [second]
+    assert [r["document_id"] for r in post(foreign + "search", "bob", query)["results"]] == [other]
+    exported = post(original + "/export", "alice", {})
+    assert stack.get(original)["text"] == exported["text"] == "合成报告 North-only"
+    result = post(root + "summaries", "alice", {"document_ids": [first, second]})
+    session = root + "sessions/" + result["session_id"]
+    summary = root + "summaries/" + result["summary_id"]
+    citation = root + "citations/" + result["citations"][1]["citation_id"]
+    assert stack.get(session)["summaries"] == [result]
+    assert stack.get(citation) == result["citations"][1]
+    assert stack.get(summary) == result
+    stack.get(session, "carol", 404)
+    stack.get(citation, "carol", 404)
+    stack.run("document-access", "A", first, "alice", "deny")
+    # Keep exactly the same index and running core, including its hot cache.
+    with closing(sqlite3.connect(stack.db)) as db:
+        assert db.execute("SELECT 1 FROM knowledge_terms WHERE document_id=?", (first,)).fetchone()
+        assert not db.execute("SELECT 1 FROM knowledge_outbox").fetchone()
+    assert [r["document_id"] for r in post(search, "alice", query)["results"]] == [second]
+    assert post(search, "alice", {"query": "North-only"}) == {"results": []}
+    for route in (original, session, summary, citation):
+        assert stack.get(route, "alice", 404) == {"error": "not_found"}
+    post(original + "/export", "alice", {}, 404)
+    post(root + "summaries", "alice", {"document_ids": [first, second]}, 404)
+    post(root + "summaries", "alice", {"document_ids": [second], "session_id": result["session_id"]}, 404)
+    (record,) = admin("knowledge-exports", "A")
+    assert record["export_id"] == exported["export_id"] and record["disposition"] == "review"
+    assert admin("check-knowledge") == {"checked": 3, "damaged": 0, "orphans": 0, "removed": 0}
+    stop(stack.core)
+    stack.serve()
+    assert stack.get(root + "documents/" + second)["text"] == "合成报告 South-only"
+    stack.get(summary, "alice", 404)
+    assert admin("index-knowledge", "--rebuild")["processed"] == 3
+    assert post(search, "alice", query) == post(search, "carol", query)
+    assert not stack.legacy_dir.exists()
+
+
+def test_knowledge_missing_original_and_audit_failure_return_generic_errors(stack):
+    path = stack.db.parent / "private.txt"
+    path.write_text("unique marker for cache tests", encoding="utf-8")
+    doc = json.loads(
+        subprocess.check_output(
+            [*stack.command, "publish-document", "A", "--title", "Synthetic", "--file", str(path)], cwd=ROOT, timeout=10
+        )
+    )["document_id"]
+    stack.run("document-access", "A", doc, "alice", "read-export")
+    stack.run("index-knowledge")
+    root = "/v1/projects/A/knowledge/"
+
+    def search():
+        return stack.http.post(root + "search", headers=stack.headers(), json={"query": "unique marker"})
+
+    assert search().json()["results"][0]["document_id"] == doc
+    with closing(sqlite3.connect(stack.db)) as db:
+        db.execute("""CREATE TRIGGER stop_delivery BEFORE INSERT ON knowledge_audit
+                     BEGIN SELECT RAISE(ABORT,'private audit failure'); END""")
+        assert stack.get(root + "documents/" + doc, status=503) == {"error": "ledger_unavailable"}
+        response = stack.http.post(root + "documents/" + doc + "/export", headers=stack.headers(), json={})
+        assert response.status_code == 503 and response.json() == {"error": "ledger_unavailable"}
+        assert not db.execute("SELECT 1 FROM knowledge_exports").fetchone()
+        db.execute("DROP TRIGGER stop_delivery")
+    (path,) = stack.db.with_name(stack.db.name + ".knowledge.artifacts").glob("*.blob")
+    path.write_bytes(b"changed")
+    reply = search()
+    assert reply.status_code == 500 and reply.json() == {"error": "artifact_integrity_failed"}
+    stack.get(root + "documents/" + doc, "carol", 404)
+    stack.run("document-access", "A", doc, "alice", "deny")
+    assert search().json() == {"results": []}
+
+
+def test_knowledge_example_verifies_unicode_citations_and_private_export(stack):
+    directory = stack.db.parent
+    credentials = directory / "visitor.json"
+    stack.run("new-actor", "visitor", "--token-file", str(credentials))
+    stack.run("grant", "A", "visitor", "reader")
+    text = "  资料记录\nExample fixture 中文测试.\n"
+    sample = directory / "source.txt"
+    sample.write_bytes(text.encode())
+    doc = json.loads(
+        subprocess.check_output(
+            [*stack.command, "publish-document", "A", "--title", "Example", "--file", str(sample)], cwd=ROOT, timeout=10
+        )
+    )["document_id"]
+    stack.run("document-access", "A", doc, "visitor", "read-export")
+    stack.run("index-knowledge")
+    command = [
+        sys.executable,
+        "examples/project_knowledge.py",
+        "--project",
+        "A",
+        "--port",
+        str(stack.port),
+        "--token-file",
+        str(credentials),
+    ]
+    token = json.loads(credentials.read_text())["visitor"]
+
+    def client(*args, query="", error=None):
+        result = subprocess.run(
+            [*command, *args], input=query.encode(), capture_output=True, cwd=ROOT, timeout=10, check=False
+        )
+        assert token.encode() not in result.stdout + result.stderr
+        if error:
+            assert result.returncode != 0 and error.encode() in result.stderr and not result.stdout
+            return None
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    assert client("search", query="中文测试")["results"][0]["document_id"] == doc
+    assert client("read", doc)["text"] == text
+    summary = client("summarize", doc)
+    assert client("summary", summary["summary_id"]) == summary
+    assert client("session", summary["session_id"])["summaries"] == [summary]
+    citation = summary["citations"][0]["citation_id"]
+    assert client("citation", citation)["verified"] is True
+    path = directory / "copy.txt"
+    assert client("export", doc, "--output", str(path))["digest"] == hashlib.sha256(text.encode()).hexdigest()
+    assert path.read_bytes() == text.encode()
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o077 == 0
+    client("export", doc, "--output", str(path), error="new output file")
+    stack.run("document-access", "A", doc, "visitor", "deny")
+    client("citation", citation, error="HTTP 404")
+    client("export", doc, "--output", str(directory / "blocked.txt"), error="HTTP 404")
+    assert not (directory / "blocked.txt").exists()
+    assert path.read_bytes() == text.encode()
